@@ -59,6 +59,7 @@ describe("what Zigbee2MQTT is started with", () => {
   it("reads a line of its log", () => {
     expect(logLine("[2026-12-27 10:00:00] error: \tz2m: Error while starting zigbee-herdsman")).toEqual({ level: "error", text: "z2m: Error while starting zigbee-herdsman" });
     expect(logLine("[2026-12-27 10:00:00] warning: \tzh:ember: slow")).toEqual({ level: "warn", text: "zh:ember: slow" });
+    expect(logLine("[2026-12-27 12:04:33] \u001b[31merror\u001b[39m: \tzh:adapter:transport: TCP socket error")).toEqual({ level: "error", text: "zh:adapter:transport: TCP socket error" });
     expect(logLine("something else")).toEqual({ level: "info", text: "something else" });
   });
   it("knows the engine's version", () => {

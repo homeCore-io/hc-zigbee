@@ -85,7 +85,12 @@ export function firstConfig(s: EngineSettings): string {
   ].join("\n");
 }
 
-/** What the plugin sets on every start, over the file. The password and token are only ever here. */
+/**
+ * What the plugin sets on every start, over the file. Zigbee2MQTT writes
+ * overrides into configuration.yaml whenever it saves its settings, so the
+ * broker password and the token end up there too: the file is the plugin's
+ * own (mode 600), and so are the backups made from it.
+ */
 export function engineEnv(s: EngineSettings): Record<string, string> {
   const env: Record<string, string> = {
     ZIGBEE2MQTT_DATA: s.dataDir,
@@ -146,8 +151,10 @@ function freePort(): Promise<number> {
 
 /** A line of Zigbee2MQTT's console log: its level, and the text without its date. */
 export function logLine(line: string): { level: LogLevel; text: string } {
-  const m = /^\[[^\]]*\]\s*(debug|info|warning|warn|error):\s*(.*)$/i.exec(line.trim());
-  if (!m) return { level: "info", text: line.trim() };
+  // It colors the level for a terminal.
+  const plain = line.replace(/\u001b\[[0-9;]*m/g, "").trim();
+  const m = /^\[[^\]]*\]\s*(debug|info|warning|warn|error):\s*(.*)$/i.exec(plain);
+  if (!m) return { level: "info", text: plain };
   const l = m[1].toLowerCase();
   return { level: l === "warning" ? "warn" : (l as LogLevel), text: m[2] };
 }
@@ -165,7 +172,7 @@ export class Engine {
   private closed = false;
   private startedAt = 0;
   private fails = 0;
-  /** The last warning or error it printed, which is usually why it stopped. */
+  /** The first error it printed in this run, which is usually why it stopped. */
   private lastTrouble = "";
   state: EngineState = "stopped";
   /** Why it last stopped, for a person; empty while it runs. */
@@ -219,11 +226,11 @@ export class Engine {
         for (const raw of parts) {
           if (!raw.trim()) continue;
           const { level, text } = logLine(raw);
-          const labelled = /^\[[^\]]*\]\s*\w+:/.test(raw.trim());
+          const labelled = text !== raw.trim() || /^\[[^\]]*\]/.test(raw.trim());
           const at = !labelled && fallback === "error" ? "error" : level;
-          // Its own complaints, or the line of a crash that names the error;
-          // not the rest of a stack trace.
-          if (labelled ? at === "warn" || at === "error" : /\bError\b/.test(text)) this.lastTrouble = text;
+          // The first error of a run is the cause; what follows it is the
+          // same failure said again, then a stack trace.
+          if (!this.lastTrouble && (labelled ? at === "error" : /\bError\b/.test(text))) this.lastTrouble = text;
           this.log(at, `Zigbee2MQTT: ${text}`);
         }
       });
@@ -246,7 +253,7 @@ export class Engine {
       this.backoff = 2_000;
       this.fails = 0;
     }
-    this.fail(this.lastTrouble ? `${how}; its last complaint: ${this.lastTrouble}` : how);
+    this.fail(this.lastTrouble ? `${how}, after saying: ${this.lastTrouble}` : how);
   }
 
   private fail(why: string): void {
