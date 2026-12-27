@@ -27,6 +27,25 @@ homeCore ── MQTT ── hc-zigbee ── web socket ── Zigbee2MQTT ─�
 - **Ids** come from the device's Zigbee address (`zigbee.00124b002502f089`),
   never its friendly name, so renaming a device breaks nothing.
 
+## What it does
+
+- **Devices**: every paired device, with its controls, readings, battery and
+  signal; pairing, also by install code; firmware checks and updates.
+- **Groups**: a Zigbee group with something switchable in it is a homeCore
+  device of its members' kind (`zigbee.group<id>`), so three lights dim in one
+  radio message. Members, scenes and the remotes bound to it are managed on
+  the Groups tab.
+- **A device's own page** gets a Zigbee section: signal, its way to the
+  coordinator, the options its model offers, what it works with directly
+  (bindings), how often it reports, and upkeep.
+- **Network**: a live map, and a scan of which device hears which.
+- **Settings**: the connection, every Zigbee2MQTT setting in groups (read
+  from the description Zigbee2MQTT publishes, so new ones appear on their
+  own), restart, and backups kept in the plugin's data folder.
+
+Every one of these is also a plugin action, so homeCore's Assistant and
+automations can use them; `src/plugin.ts` lists them with their parameters.
+
 ## Settings
 
 ```toml

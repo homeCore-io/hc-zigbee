@@ -540,11 +540,11 @@ export class ZigbeePlugin extends PluginBase {
     }
     if (this.link?.connected && this.synced) {
       if (this.info?.restart_required) {
-        notices.push(PluginNotice.info("restart_required", "Zigbee2MQTT has settings that take effect after it restarts."));
+        notices.push(PluginNotice.info("restart_required", "Zigbee2MQTT has settings that take effect after it restarts.", { remedy: "Restart it from the plugin's Settings tab. Devices stay paired; control pauses for about 20 seconds." }));
       }
       if (!this.availabilityOn) {
         notices.push(PluginNotice.info("availability_off", "Zigbee2MQTT is not watching for devices that stop answering, so a dead device looks the same as a quiet one.", {
-          remedy: "Turn on Availability in Zigbee2MQTT's settings, then restart it.",
+          remedy: "On the plugin's Settings tab, open Availability, turn on Enabled and save, then restart Zigbee2MQTT from there.",
         }));
       }
       const gone = [...this.z2m.values()].filter((d) => d.type !== "Coordinator" && this.availabilityOn && this.answering.get(d.ieee_address) === false);
@@ -556,11 +556,11 @@ export class ZigbeePlugin extends PluginBase {
       const unread = [...this.z2m.values()].filter((d) => d.type !== "Coordinator" && d.interview_state === "FAILED");
       if (unread.length > 0) {
         notices.push(PluginNotice.warning("interview_failed", `Zigbee2MQTT could not read what ${unread.map((d) => d.friendly_name).join(", ")} can do.`, {
-          remedy: "Wake the device (press its button) and read it again, or remove it and pair it again.",
+          remedy: "Wake the device (press its button), then use Read again on the device's own page; or remove it and pair it again.",
         }));
       }
       if (this.z2m.size <= 1) {
-        notices.push(PluginNotice.info("no_devices", "No Zigbee devices are paired yet.", { remedy: "Use \"Let new devices join\", then put the device in pairing mode." }));
+        notices.push(PluginNotice.info("no_devices", "No Zigbee devices are paired yet.", { remedy: "On the plugin's Devices tab, press Add a device, then put the device in pairing mode." }));
       }
     }
     this.notices.set(notices);
