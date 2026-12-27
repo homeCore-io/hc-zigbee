@@ -73,13 +73,21 @@
 		const c = await hc.config.get();
 		if (!c.ok) return void (configError = `Could not read the plugin's settings: ${c.error}`);
 		configError = '';
-		savedAddress = address = String(c.data?.zigbee?.address ?? '');
-		hasToken = !!c.data?.zigbee?.token;
-		savedMode = mode = c.data?.zigbee?.mode === 'builtin' ? 'builtin' : 'own';
-		savedAdapter = adapter = String(c.data?.zigbee?.adapter ?? '');
-		savedAdapterType = adapterType = String(c.data?.zigbee?.adapter_type ?? 'auto');
-		savedPage = page = c.data?.zigbee?.page === true;
-		savedPagePort = pagePort = Number(c.data?.zigbee?.page_port ?? 8485);
+		let cfg = c.data && typeof c.data === 'object' ? c.data.zigbee : null;
+		if (!cfg || typeof cfg !== 'object') {
+			// A plugin run outside homeCore keeps its own file, which comes as text:
+			// what it says it is running on is the same thing.
+			const st = await hc.query('status');
+			const e = failed(st) ? null : st.data?.engine;
+			cfg = e ? { mode: 'builtin', adapter: e.adapter ?? '', adapter_type: e.adapter_type, page: !!e.page, page_port: e.page?.port } : {};
+		}
+		savedAddress = address = String(cfg.address ?? '');
+		hasToken = !!cfg.token;
+		savedMode = mode = cfg.mode === 'builtin' ? 'builtin' : 'own';
+		savedAdapter = adapter = String(cfg.adapter ?? '');
+		savedAdapterType = adapterType = String(cfg.adapter_type ?? 'auto');
+		savedPage = page = cfg.page === true;
+		savedPagePort = pagePort = Number(cfg.page_port ?? 8485);
 	}
 	$effect(() => {
 		if (hc && admin) void readConfig();
