@@ -4,13 +4,17 @@
 // every router for its neighbors: slow, and it loads the network, so it is
 // run on request and kept.
 
-/** One radio link from a scan: `from` hears `to` at `lqi`. */
+/**
+ * One radio link from a scan: `to` hears `from` at `lqi`. Zigbee2MQTT reads
+ * each router's neighbor table and reports one link per entry, with the
+ * neighbor as the source and the router asked as the target.
+ */
 export interface Link {
   from: string;
   to: string;
   /** 0 to 255, as the hearing side measured it. */
   lqi: number;
-  /** `from`'s part: the parent of `to`, its child, or a neighboring router. */
+  /** What `from` is to `to`: its parent, its child, or a neighboring router. */
   relation: "parent" | "child" | "sibling" | "other";
 }
 
@@ -22,7 +26,9 @@ export interface Scan {
   failed: string[];
 }
 
-// Zigbee's neighbor table: 0 parent, 1 child, 2 sibling, 3 none, 4 previous child.
+// Zigbee's neighbor table, the neighbor's part: 0 parent, 1 child, 2 sibling,
+// 3 none, 4 previous child. Checked against Zigbee2MQTT 2.14.4: a sensor on
+// the coordinator comes back as source sensor, target coordinator, 1.
 const RELATION: Link["relation"][] = ["parent", "child", "sibling", "other", "other"];
 
 const address = (v: unknown): string | null => {
@@ -85,7 +91,7 @@ export function parentsOf(scan: Scan | null, known: Set<string>, coordinator: st
   const seen = new Map<string, number>();
   for (const l of scan.links) {
     if (!known.has(l.from) || !known.has(l.to)) continue;
-    const pair = l.relation === "child" ? [l.to, l.from] : l.relation === "parent" ? [l.from, l.to] : null;
+    const pair = l.relation === "child" ? [l.from, l.to] : l.relation === "parent" ? [l.to, l.from] : null;
     if (!pair) continue;
     const [child, parent] = pair;
     if (child === coordinator) continue;

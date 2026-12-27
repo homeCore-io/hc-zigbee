@@ -7,13 +7,13 @@ const C = "0x00000000000000c0"; // end device
 const link = (from: string, to: string, lqi: number, relationship: number) => ({ source: { ieeeAddr: from }, target: { ieeeAddr: to }, lqi, relationship });
 
 describe("a scan of the network", () => {
-  const raw = { nodes: [{ ieeeAddr: A }, { ieeeAddr: B, failed: ["lqi"] }, { ieeeAddr: C }], links: [link(B, A, 200, 0), link(A, B, 180, 1), link(C, B, 90, 0), link(B, "0x00000000000000B0", 5, 2), { lqi: 4 }] };
+  const raw = { nodes: [{ ieeeAddr: A }, { ieeeAddr: B, failed: ["lqi"] }, { ieeeAddr: C }], links: [link(B, A, 200, 1), link(A, B, 180, 0), link(C, B, 90, 1), link(B, "0x00000000000000B0", 5, 2), { lqi: 4 }] };
   const scan = scanFrom(raw, new Date("2026-12-26T03:10:00Z"));
 
   it("keeps one line per pair of devices, the stronger report", () => {
     expect(scan.links).toEqual([
-      { from: B, to: A, lqi: 200, relation: "parent" },
-      { from: C, to: B, lqi: 90, relation: "parent" },
+      { from: B, to: A, lqi: 200, relation: "child" },
+      { from: C, to: B, lqi: 90, relation: "child" },
     ]);
     expect(scan.at).toBe("2026-12-26T03:10:00.000Z");
   });
@@ -40,7 +40,28 @@ describe("a scan of the network", () => {
   });
 
   it("prefers a parent link to a neighbor's stronger one", () => {
-    const s = scanFrom({ nodes: [], links: [link(B, A, 250, 2), link(A, B, 100, 1)] });
-    expect(s.links).toEqual([{ from: A, to: B, lqi: 100, relation: "child" }]);
+    const s = scanFrom({ nodes: [], links: [link(B, A, 250, 2), link(A, B, 100, 0)] });
+    expect(s.links).toEqual([{ from: A, to: B, lqi: 100, relation: "parent" }]);
+  });
+
+  it("reads Zigbee2MQTT's own answer: the coordinator lists a sensor as its child", () => {
+    // The shape Zigbee2MQTT 2.14.4 sent for one sensor on the coordinator.
+    const real = {
+      nodes: [
+        { ieeeAddr: A, friendlyName: "Coordinator", networkAddress: 0, type: "Coordinator", failed: [] },
+        { ieeeAddr: C, friendlyName: "Sensor", networkAddress: 63599, type: "EndDevice", modelID: "SNZB-02P", lastSeen: 1 },
+      ],
+      links: [
+        {
+          source: { ieeeAddr: C, networkAddress: 63599 }, target: { ieeeAddr: A, networkAddress: 0 },
+          sourceIeeeAddr: C, sourceNwkAddr: 63599, targetIeeeAddr: A,
+          lqi: 106, linkquality: 106, relationship: 1, depth: 1, deviceType: 2, permitJoining: 2, rxOnWhenIdle: 0, routes: [],
+        },
+      ],
+    };
+    const s = scanFrom(real);
+    expect(s.links).toEqual([{ from: C, to: A, lqi: 106, relation: "child" }]);
+    expect(s.failed).toEqual([]);
+    expect(parentsOf(s, new Set([A, C]), A)).toEqual({ [C]: A });
   });
 });
