@@ -16,6 +16,7 @@
 //   {"device": "Desk remote", "action": "on"}
 //   {"device": "Hall plug", "availability": "offline"}
 //   {"device": "Hall plug", "refuse": true}        the next set fails, as a device out of reach does
+//   {"join": "door"}                              a new door sensor pairs
 
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -209,9 +210,33 @@ export async function startStandin({ port = 0, token = "", availability = false,
     });
   });
 
+  /** A new door sensor pairs: joined, read, then in the device list, as Zigbee2MQTT does it. */
+  let joins = 0;
+  function pair(model) {
+    const ieee = `0x00158d00099${String(100 + joins++).padStart(5, "0")}`;
+    const like = devices.find((d) => d.friendly_name === "Front door");
+    const d = { ...structuredClone(like), ieee_address: ieee, friendly_name: ieee, network_address: 40000 + joins, interview_completed: false, interview_state: "IN_PROGRESS" };
+    if (model !== "door") d.definition = { ...d.definition, description: model };
+    const data = { friendly_name: ieee, ieee_address: ieee };
+    all("bridge/event", { type: "device_joined", data });
+    all("bridge/event", { type: "device_interview", data: { ...data, status: "started" } });
+    devices.push(d);
+    online.set(ieee, true);
+    all("bridge/devices", devices);
+    setTimeout(() => {
+      d.interview_completed = true;
+      d.interview_state = "SUCCESSFUL";
+      all("bridge/event", { type: "device_interview", data: { ...data, status: "successful", supported: true, definition: d.definition } });
+      all("bridge/devices", devices);
+      states.set(ieee, { contact: true, battery: 100, linkquality: 150 });
+      all(ieee, states.get(ieee));
+    }, 1500);
+  }
+
   /** A JSON line as on stdin: a reading changes, a device drops off, the next set fails. */
   function line(text) {
     const m = JSON.parse(text);
+    if (m.join) return pair(String(m.join));
     const d = byName(m.device);
     if (!d) throw new Error(`no device called ${m.device}`);
     const { device: _d, availability: a, refuse: r, ...patch } = m;
@@ -242,7 +267,7 @@ export async function startStandin({ port = 0, token = "", availability = false,
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const arg = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
   const s = await startStandin({ port: Number(arg("--port") ?? 8099), token: arg("--token") ?? "", availability: process.argv.includes("--availability"), quiet: false });
-  console.log(`Zigbee2MQTT stand-in on ${s.url} with ${s.devices.length - 1} devices. JSON lines on stdin change readings.`);
+  console.log(`Zigbee2MQTT stand-in on ${s.url} with ${s.devices.length - 1} devices. JSON lines on stdin change readings; {"join":"door"} pairs a new sensor.`);
   process.stdin.setEncoding("utf8");
   let buffer = "";
   process.stdin.on("data", (chunk) => {

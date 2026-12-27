@@ -25,6 +25,9 @@ const DOWN_NOTICE_AFTER_MS = 20_000;
 const SCAN_TIMEOUT_MS = 5 * 60_000;
 /** What Zigbee2MQTT sends on connect is what it remembers, not what was just heard. */
 const REPLAY_MS = 3_000;
+/** How long a device counts as just joined, for the Devices screen to offer naming it. */
+const JOINED_MS = 30 * 60_000;
+const joinedAt = (at: number | undefined): string | null => (at !== undefined && Date.now() - at < JOINED_MS ? new Date(at).toISOString() : null);
 const LEVEL_RANK: Record<string, number> = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
 
 export const ACTIONS = [
@@ -79,6 +82,8 @@ export class ZigbeePlugin extends PluginBase {
   private downTimer: NodeJS.Timeout | null = null;
   /** When each Zigbee device was last heard, and how often since this started. */
   private readonly heard = new Map<string, { at: number; count: number }>();
+  /** When each device joined, since the plugin started. */
+  private readonly joined = new Map<string, number>();
   private linkUpAt = 0;
   private readonly startedAt = Date.now();
   private scan: Scan | null = null;
@@ -219,10 +224,18 @@ export class ZigbeePlugin extends PluginBase {
       const p = (payload ?? {}) as { level?: unknown; message?: unknown };
       if (p.level === "error" && typeof p.message === "string") this.onZ2mError(p.message);
     } else if (what === "event") {
-      const p = (payload ?? {}) as { type?: unknown; data?: { friendly_name?: unknown; status?: unknown } };
+      const p = (payload ?? {}) as { type?: unknown; data?: { friendly_name?: unknown; status?: unknown; ieee_address?: unknown } };
       const name = typeof p.data?.friendly_name === "string" ? p.data.friendly_name : "a device";
-      if (p.type === "device_joined") this.log("info", `${name} joined the Zigbee network; Zigbee2MQTT is reading what it can do`);
-      else if (p.type === "device_leave") this.log("info", `${name} left the Zigbee network`);
+      const ieee = typeof p.data?.ieee_address === "string" ? p.data.ieee_address : null;
+      if (p.type === "device_joined") {
+        this.log("info", `${name} joined the Zigbee network; Zigbee2MQTT is reading what it can do`);
+        // Kept so the Devices screen can offer to name it; an old device that
+        // only rejoined is one of these too, and is shown the same way.
+        if (ieee) this.joined.set(ieee, Date.now());
+      } else if (p.type === "device_leave") {
+        this.log("info", `${name} left the Zigbee network`);
+        if (ieee) this.joined.delete(ieee);
+      }
       else if (p.type === "device_interview" && p.data?.status === "failed") this.log("warn", `Zigbee2MQTT could not read what ${name} can do; it will not work until it is paired again or read again`);
     }
   }
@@ -642,6 +655,7 @@ export class ZigbeePlugin extends PluginBase {
         link_quality: typeof s.linkquality === "number" ? s.linkquality : null,
         battery_pct: typeof s.battery === "number" ? s.battery : null,
         last_seen: s.last_seen ?? null,
+        joined_at: joinedAt(this.joined.get(z.ieee_address)),
         devices: mine.map((d) => ({ id: d.id, name: d.name, kind: d.kind })),
       };
     });

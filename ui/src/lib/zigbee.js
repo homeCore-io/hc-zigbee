@@ -43,7 +43,7 @@ export const kindOf = (n) => n.devices?.[0]?.kind ?? (isRouter(n) ? 'router' : '
 export const FAMILIES = [
 	['light', 'Lights', ['light']],
 	['plug', 'Plugs and switches', ['switch']],
-	['sensor', 'Sensors', ['temperature_sensor', 'contact_sensor', 'motion_sensor', 'water_sensor', 'smoke_sensor', 'sensor']],
+	['sensor', 'Sensors', ['temperature_sensor', 'contact_sensor', 'motion_sensor', 'occupancy_sensor', 'water_sensor', 'smoke_sensor', 'sensor']],
 	['cover', 'Covers and locks', ['cover', 'lock']],
 	['remote', 'Remotes', ['remote']],
 	['climate', 'Climate', ['thermostat', 'fan']]
@@ -212,3 +212,125 @@ export function changeWords(before, after) {
 	const said = WORDS[k] ? WORDS[k](after[k]) : `${k.replaceAll('_', ' ')} ${typeof after[k] === 'object' ? 'changed' : after[k]}`;
 	return said;
 }
+
+// ---- the Devices screen ----
+
+/** Which family (a chip on Devices) a homeCore kind belongs to. */
+export const familyOf = (kind) => FAMILIES.find(([, , kinds]) => kinds.includes(kind))?.[0] ?? 'other';
+
+const KIND_WORDS = {
+	light: 'Light',
+	switch: 'Plug or switch',
+	temperature_sensor: 'Temperature sensor',
+	contact_sensor: 'Door or window sensor',
+	motion_sensor: 'Motion sensor',
+	occupancy_sensor: 'Motion sensor',
+	water_sensor: 'Leak sensor',
+	smoke_sensor: 'Smoke sensor',
+	cover: 'Cover',
+	lock: 'Lock',
+	remote: 'Remote',
+	thermostat: 'Thermostat',
+	fan: 'Fan',
+	sensor: 'Sensor'
+};
+export const kindWords = (kind) => KIND_WORDS[kind] ?? 'Device';
+
+const n = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const round = (v, places = 0) => String(Math.round(v * 10 ** places) / 10 ** places);
+
+/** A temperature in the person's unit, from °C. */
+export function temp(hc, c) {
+	const v = n(c);
+	if (v === undefined) return '';
+	return (hc?.units?.show?.(v, '°C')?.text ?? `${round(v, 1)} °C`).replace(/^-/, '−');
+}
+
+/** A color temperature in a word a person uses. */
+export const warmth = (k) => (n(k) === undefined ? '' : k < 3000 ? 'warm white' : k < 4500 ? 'white' : 'cool white');
+
+/**
+ * What a device says now, for its card and its row: the big words, the small
+ * ones beside them, and a tone ('on', 'off', 'good', 'bad', or '' for a
+ * reading). A device that is not answering says only that.
+ */
+export function nowOf(d, hc) {
+	const a = d.attributes ?? {};
+	if (!d.available) return { big: 'Not answering', small: '', tone: 'bad' };
+	if (a.water_detected === true) return { big: 'Wet', small: '', tone: 'bad' };
+	if (a.water_detected === false) return { big: 'Dry', small: '', tone: 'good' };
+	if (a.smoke === true) return { big: 'Smoke', small: '', tone: 'bad' };
+	if (a.smoke === false) return { big: 'Clear', small: '', tone: 'good' };
+	if (typeof a.open === 'boolean' && d.device_type !== 'cover') return { big: a.open ? 'Open' : 'Closed', small: '', tone: a.open ? 'on' : 'off' };
+	if (n(a.position) !== undefined) return { big: `${round(a.position)}%`, small: a.position === 0 ? 'closed' : 'open', tone: a.position > 0 ? 'on' : 'off' };
+	if (typeof a.locked === 'boolean') return { big: a.locked ? 'Locked' : 'Unlocked', small: '', tone: a.locked ? 'good' : 'on' };
+	const moving = a.motion ?? a.occupied;
+	if (typeof moving === 'boolean') return { big: moving ? 'Movement' : 'Still', small: '', tone: moving ? 'on' : 'off' };
+	if (n(a.temperature) !== undefined && typeof a.on !== 'boolean') return { big: temp(hc, a.temperature), small: n(a.humidity) !== undefined ? `${round(a.humidity)}% humidity` : '', tone: '' };
+	if (typeof a.on === 'boolean') {
+		if (n(a.power_w) !== undefined) return { big: a.on ? `${round(a.power_w, a.power_w < 10 ? 1 : 0)} W` : 'Off', small: n(a.energy_kwh) !== undefined ? `${round(a.energy_kwh, 1)} kWh in all` : '', tone: a.on ? 'on' : 'off' };
+		if (!a.on) return { big: 'Off', small: '', tone: 'off' };
+		return { big: n(a.brightness_pct) !== undefined ? `${round(a.brightness_pct)}%` : 'On', small: warmth(a.color_temp), tone: 'on' };
+	}
+	if (n(a.humidity) !== undefined) return { big: `${round(a.humidity)}%`, small: 'humidity', tone: '' };
+	if (d.device_type === 'remote' || 'action' in a) return { big: a.action ? String(a.action).replaceAll('_', ' ') : 'Waiting', small: a.action ? 'pressed' : 'for a press', tone: a.action ? 'on' : 'off' };
+	return { big: 'Reporting', small: '', tone: '' };
+}
+
+/** The reading a card charts over the last day, if its kind has one. */
+export function chartOf(d) {
+	const a = d.attributes ?? {};
+	if (n(a.power_w) !== undefined) return 'power_w';
+	if (n(a.temperature) !== undefined && typeof a.on !== 'boolean') return 'temperature';
+	if (typeof a.open === 'boolean' && d.device_type !== 'cover') return 'open';
+	return '';
+}
+
+/**
+ * A line through `points` ({ at, value }) in a box `width` by `height`:
+ * the path for the line and the one that fills under it. '' for fewer than
+ * two numbers. A flat run is drawn in the middle.
+ */
+export function spark(points, width = 240, height = 36) {
+	const list = (points ?? []).map((p) => ({ t: Date.parse(p.at), v: n(p.value) })).filter((p) => Number.isFinite(p.t) && p.v !== undefined);
+	if (list.length < 2) return { line: '', fill: '' };
+	const t0 = list[0].t;
+	const span = list.at(-1).t - t0 || 1;
+	const lo = Math.min(...list.map((p) => p.v));
+	const range = Math.max(...list.map((p) => p.v)) - lo;
+	const y = (v) => (range ? height - 2 - ((v - lo) / range) * (height - 4) : height / 2);
+	const pts = list.map((p) => `${round(((p.t - t0) / span) * width, 1)},${round(y(p.v), 1)}`);
+	const line = `M${pts.join('L')}`;
+	return { line, fill: `${line}L${width},${height}L0,${height}Z` };
+}
+
+/** How many times a true/false reading became true in `points`. */
+export function times(points) {
+	let count = 0;
+	let was;
+	for (const p of points ?? []) {
+		if (p.value === true && was !== true) count++;
+		was = p.value;
+	}
+	return count;
+}
+
+/** Trouble first: not answering, then not read, then low battery, then weak, then the rest. */
+export function rank(d, node) {
+	if (!d.available) return 0;
+	if (node && node.read !== 'SUCCESSFUL') return 1;
+	if (lowBattery(d, node)) return 2;
+	if (band(node?.link_quality) === 'weak') return 3;
+	return 4;
+}
+export const batteryOf = (d, node) => n(d.attributes?.battery_pct) ?? n(node?.battery_pct);
+export const lowBattery = (d, node) => d.attributes?.battery_low === true || (batteryOf(d, node) ?? 100) <= 15;
+
+/** Time left, as a clock: "3:12". */
+export function clock(ms) {
+	const s = Math.max(0, Math.round(ms / 1000));
+	return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/** How many of four signal bars are lit for a 0 to 255 signal. */
+export const bars = (lqi) => (n(lqi) === undefined ? 0 : lqi >= 180 ? 4 : lqi >= GOOD ? 3 : lqi >= FAIR ? 2 : 1);
