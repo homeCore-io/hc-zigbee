@@ -43,6 +43,8 @@ const SECTIONS: [id: string, title: string, lead: string, prefixes: string[]][] 
 // Managed elsewhere (devices, groups), free-form, or too dangerous for a form:
 // a new network key or network id means pairing every device again.
 const LEFT_OUT = ["devices", "groups", "device_options", "map_options", "advanced.network_key", "advanced.pan_id", "advanced.ext_pan_id", "advanced.log_syslog", "advanced.log_namespaced_levels", "version"];
+/** Built in, the plugin gives these at every start, over the file: changing them here would do nothing. */
+const MANAGED = ["mqtt.server", "mqtt.user", "mqtt.password", "mqtt.client_id", "serial.port", "serial.adapter", "frontend."];
 const SECRET = /(^|[._])(password|auth_token|network_key|key)$/;
 
 const typesOf = (n: Node): string[] => (Array.isArray(n.type) ? n.type : typeof n.type === "string" ? [n.type] : []);
@@ -65,13 +67,14 @@ function fieldOf(path: string, n: Node, config: unknown): SettingField | null {
 }
 
 /** Zigbee2MQTT's settings as sections of fields, and the settings no form is drawn for. */
-export function settingsOf(schema: unknown, config: unknown): { sections: SettingSection[]; skipped: string[] } {
+export function settingsOf(schema: unknown, config: unknown, builtin = false): { sections: SettingSection[]; skipped: string[] } {
   const found: SettingField[] = [];
   const skipped: string[] = [];
   const walk = (n: Node, prefix: string, inherited: boolean) => {
     for (const [key, child] of Object.entries((n?.properties ?? {}) as Record<string, Node>)) {
       const path = prefix ? `${prefix}.${key}` : key;
       if (LEFT_OUT.includes(path)) continue;
+      if (builtin && MANAGED.some((m) => (m.endsWith(".") ? path.startsWith(m) : path === m))) continue;
       const node = inherited && child.requiresRestart === undefined ? { ...child, requiresRestart: true } : child;
       if (typesOf(child).includes("object") && child.properties) { walk(child, path, node.requiresRestart === true); continue; }
       const f = fieldOf(path, node, config);

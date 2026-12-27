@@ -14,8 +14,10 @@
     "id": "plugin.zigbee",
     "name": "Zigbee",
     "category": "Devices",
-    "min_core": "0.3.18",
-    "ui": "ui/dist"
+    "min_core": "0.3.20",
+    "ui": "ui/dist",
+    "engines": { "zigbee2mqtt": "2" },
+    "topics": ["zigbee2mqtt"]
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

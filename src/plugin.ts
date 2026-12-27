@@ -17,6 +17,7 @@ import { optionsFor, settingsOf } from "./z2msettings.js";
 import { groupAsDevice, groupKey, groupable } from "./groups.js";
 import { BINDABLE, bindableOf, bindingsOf, endpointsOf, optionsOf, reportingOf, type Group } from "./detail.js";
 import { CONFIG_DESCRIPTOR, CONFIG_SCHEMA } from "./settings.js";
+import { ENGINE_ENV, Engine, linkSecrets } from "./engine.js";
 
 /** State that follows a command within this long is reported as its result. */
 const CAUSE_WINDOW_MS = 5_000;
@@ -173,7 +174,7 @@ export class ZigbeePlugin extends PluginBase {
   private readonly answering = new Map<string, boolean>();
   private readonly causes = new Map<string, { payload: Record<string, unknown>; until: number }>();
   private readonly waiting = new Map<string, Waiting[]>();
-  private readonly link: Z2mLink | null;
+  private link: Z2mLink | null;
   private mqttUp = false;
   /** Devices are known only once Zigbee2MQTT has listed them; until then reconcile nothing. */
   private synced = false;
@@ -181,6 +182,10 @@ export class ZigbeePlugin extends PluginBase {
   private bridgeOnline: boolean | null = null;
   private downSince: number | null = null;
   private downWhy = "";
+  private engine: Engine | null = null;
+  private builtinUrl = "";
+  /** Built in: why Zigbee2MQTT was not started at all. */
+  private builtinProblem: "" | "no_engine" | "no_adapter" | "start_failed" = "";
   private downTimer: NodeJS.Timeout | null = null;
   /** When each Zigbee device was last heard, and how often since this started. */
   private readonly heard = new Map<string, { at: number; count: number }>();
@@ -204,13 +209,45 @@ export class ZigbeePlugin extends PluginBase {
       password: config.homecore.password,
     });
     const z = config.zigbee;
-    this.link = z.mode === "own" && z.url
-      ? new Z2mLink(z.url, z.token, (level, message) => this.log(level, message), {
-        onUp: () => this.onLinkUp(),
-        onDown: (why) => this.onLinkDown(why),
-        onMessage: (topic, payload) => this.onMessage(topic, payload),
-      })
-      : null;
+    this.link = z.mode === "own" && z.url ? this.linkTo(z.url, z.token) : null;
+  }
+
+  private linkTo(url: string, token: string): Z2mLink {
+    return new Z2mLink(url, token, (level, message) => this.log(level, message), {
+      onUp: () => this.onLinkUp(),
+      onDown: (why) => this.onLinkDown(why),
+      onMessage: (topic, payload) => this.onMessage(topic, payload),
+    });
+  }
+
+  /** Built in: start the Zigbee2MQTT homeCore delivered, and connect to it. */
+  private async startBuiltin(): Promise<void> {
+    const z = this.config.zigbee;
+    const engineDir = process.env[ENGINE_ENV];
+    if (!engineDir) {
+      this.builtinProblem = "no_engine";
+      this.log("error", `Zigbee2MQTT was not delivered with the plugin (${ENGINE_ENV} is not set), so it cannot be run here. It comes with homeCore 0.3.20 and a runtime of that age or newer; update both, or use your own Zigbee2MQTT in Settings`);
+      return;
+    }
+    if (!z.adapter) {
+      this.builtinProblem = "no_adapter";
+      this.log("warn", "No Zigbee adapter address is set, so Zigbee2MQTT is not started; set it in the plugin's Settings");
+      return;
+    }
+    const { port, token } = await linkSecrets(z.dataDir);
+    this.engine = new Engine(
+      {
+        engineDir, dataDir: join(z.dataDir, "zigbee2mqtt"),
+        broker: { host: this.config.homecore.brokerHost, port: this.config.homecore.brokerPort, user: this.config.homecore.pluginId, password: this.config.homecore.password },
+        adapter: z.adapter, adapterType: z.adapterType, port, token,
+      },
+      (level, message) => this.log(level, message),
+      () => this.refreshNotices(),
+    );
+    this.engine.start();
+    this.builtinUrl = `ws://127.0.0.1:${port}/api`;
+    this.link = this.linkTo(this.builtinUrl, token);
+    this.link.connect();
   }
 
   log(level: LogLevel, message: string): void {
@@ -234,7 +271,11 @@ export class ZigbeePlugin extends PluginBase {
     else this.log("warn", `no screens found in ${ui}, so the app shows its standard pages for Zigbee; build them with npm run build in ui/`);
     this.enableDevicePersistence(join(this.config.zigbee.dataDir, ".published-device-ids.json"));
     if (this.config.zigbee.mode === "builtin") {
-      this.log("error", "mode is \"builtin\", which this version cannot do yet: homeCore cannot run Zigbee2MQTT itself. No Zigbee device will appear until mode is \"own\" with the address of a Zigbee2MQTT you run");
+      this.startBuiltin().catch((e: Error) => {
+        this.builtinProblem = "start_failed";
+        this.log("error", `Zigbee2MQTT could not be set up here: ${e.message}. No Zigbee device will appear; fix that and restart the plugin`);
+        this.refreshNotices();
+      });
     } else if (!this.link) {
       this.log("warn", "no Zigbee2MQTT address is set, so there is nothing to connect to; set it in the plugin's Settings");
     }
@@ -255,9 +296,11 @@ export class ZigbeePlugin extends PluginBase {
     this.refreshNotices();
   }
 
-  onStop(): void {
+  async onStop(): Promise<void> {
     if (this.downTimer) clearTimeout(this.downTimer);
     this.link?.close();
+    // Zigbee2MQTT saves its network's state as it stops: wait for it.
+    await this.engine?.stop();
   }
 
   // ── The link ───────────────────────────────────────────────────────────────
@@ -266,6 +309,7 @@ export class ZigbeePlugin extends PluginBase {
     this.linkUpAt = Date.now();
     this.downSince = null;
     this.downWhy = "";
+    this.engine?.reached();
     if (this.downTimer) clearTimeout(this.downTimer);
     this.downTimer = null;
     if (this.mqttUp) this.publishPluginStatus("active");
@@ -519,16 +563,26 @@ export class ZigbeePlugin extends PluginBase {
     if (!this.mqttUp) return;
     const notices: PluginNotice[] = [];
     const z = this.config.zigbee;
-    if (z.mode === "builtin") {
-      notices.push(PluginNotice.error("builtin_not_ready", "Running Zigbee2MQTT inside homeCore is not available in this version.", {
-        remedy: "Run Zigbee2MQTT yourself for now and enter its address in Settings.",
+    if (z.mode === "builtin" && this.builtinProblem === "no_engine") {
+      notices.push(PluginNotice.error("no_engine", "homeCore did not deliver Zigbee2MQTT with the plugin, so it cannot run it.", {
+        remedy: "Update homeCore and this plugin's runtime to 0.3.20 or later, then install the plugin again. Or choose Use my own in Settings.",
+      }));
+    } else if (z.mode === "builtin" && this.builtinProblem === "no_adapter") {
+      notices.push(PluginNotice.info("no_adapter", "The Zigbee adapter's address is not set yet.", {
+        remedy: "In Settings, enter the address of your network Zigbee adapter, such as 192.168.1.50:6638.",
+      }));
+    } else if (z.mode === "builtin" && this.builtinProblem) {
+      notices.push(PluginNotice.error("builtin_failed", "Zigbee2MQTT could not be set up in homeCore.", { remedy: "The plugin's Log says why. Fix that, then restart the plugin." }));
+    } else if (z.mode === "builtin" && this.engine?.state === "failing") {
+      notices.push(PluginNotice.error("engine_stopping", `Zigbee2MQTT keeps stopping: ${this.engine.why}. Zigbee devices cannot be reached; homeCore keeps starting it again.`, {
+        remedy: "Check the adapter's power and network, and its address and type in Settings. The plugin's Log has everything Zigbee2MQTT said.",
       }));
     } else if (!this.link) {
       notices.push(PluginNotice.info("no_address", "Zigbee2MQTT's address is not set yet.", {
         remedy: "In Settings, enter the address you open Zigbee2MQTT's page at, such as 192.168.1.20:8080.",
       }));
     } else if (this.linkLost && this.downSince !== null) {
-      notices.push(PluginNotice.error("z2m_unreachable", `Cannot reach Zigbee2MQTT at ${z.url}: ${this.downWhy || "no answer"}. Zigbee devices cannot be controlled until it is back; homeCore keeps trying.`, {
+      notices.push(PluginNotice.error("z2m_unreachable", `Cannot reach Zigbee2MQTT at ${z.mode === "builtin" ? "its place in homeCore" : z.url}: ${this.downWhy || "no answer"}. Zigbee devices cannot be controlled until it is back; homeCore keeps trying.`, {
         remedy: /token/.test(this.downWhy)
           ? "Check the token in Settings against frontend.auth_token in Zigbee2MQTT."
           : "Check that Zigbee2MQTT is running, that its page (frontend) is turned on, and that the address in Settings is the one its page opens at.",
@@ -643,7 +697,7 @@ export class ZigbeePlugin extends PluginBase {
     if (action === "device") return this.detail(params);
     if (action === "groups") return this.listGroups();
     if (action === "backups") return { folder: this.backupDir, backups: this.listBackups() };
-    if (action === "z2m_settings") return { connected: this.link?.connected ?? false, version: this.info?.version ?? null, restart_required: this.info?.restart_required === true, ...settingsOf(this.info?.config_schema, this.info?.config) };
+    if (action === "z2m_settings") return { connected: this.link?.connected ?? false, version: this.info?.version ?? null, restart_required: this.info?.restart_required === true, ...settingsOf(this.info?.config_schema, this.info?.config, this.config.zigbee.mode === "builtin") };
     const link = this.link;
     if (!link?.connected) throw new Error("Zigbee2MQTT is not connected.");
     if (action === "permit_join") {
@@ -764,7 +818,7 @@ export class ZigbeePlugin extends PluginBase {
       return { name, folder: this.backupDir, backups: this.listBackups() };
     }
     if (action === "set_z2m_settings") {
-      const { sections } = settingsOf(this.info?.config_schema, this.info?.config);
+      const { sections } = settingsOf(this.info?.config_schema, this.info?.config, this.config.zigbee.mode === "builtin");
       const changes = params.changes && typeof params.changes === "object" ? (params.changes as Record<string, unknown>) : {};
       const options = optionsFor(changes, sections);
       // Names only: a password is among them.
@@ -936,7 +990,10 @@ export class ZigbeePlugin extends PluginBase {
     const i = this.info;
     return {
       mode: this.config.zigbee.mode,
-      address: this.config.zigbee.url || null,
+      address: this.config.zigbee.mode === "builtin" ? (this.config.zigbee.adapter || null) : (this.config.zigbee.url || null),
+      engine: this.config.zigbee.mode === "builtin"
+        ? { delivered: Boolean(process.env[ENGINE_ENV]), state: this.engine?.state ?? "stopped", version: this.engine?.version ?? null, problem: this.engine?.why || null, adapter: this.config.zigbee.adapter || null, adapter_type: this.config.zigbee.adapterType }
+        : null,
       connected: this.link?.connected ?? false,
       problem: this.link?.connected ? null : (this.downWhy || null),
       adapter_online: this.bridgeOnline,

@@ -44,4 +44,12 @@ describe("Zigbee2MQTT's settings as a form", () => {
     expect(() => optionsFor({ "availability.enabled": "yes" }, sections)).toThrow(/on or off/);
     expect(() => optionsFor({}, sections)).toThrow(/Nothing was changed/);
   });
+
+  it("leaves out what the plugin owns when it runs Zigbee2MQTT itself", () => {
+    const paths = (builtin: boolean) => settingsOf(info.config_schema, info.config, builtin).sections.flatMap((x) => x.fields.map((f) => f.path));
+    expect(paths(false)).toEqual(expect.arrayContaining(["mqtt.server", "serial.port", "frontend.port"]));
+    const mine = paths(true);
+    for (const p of ["mqtt.server", "mqtt.user", "serial.port", "serial.adapter", "frontend.port", "frontend.enabled"]) expect(mine).not.toContain(p);
+    expect(mine).toEqual(expect.arrayContaining(["mqtt.base_topic", "advanced.channel", "availability.enabled"]));
+  });
 });

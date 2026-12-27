@@ -34,13 +34,44 @@
 	let token = $state('');
 	let savedAddress = $state('');
 	let hasToken = $state(false);
+	let mode = $state('own');
+	let savedMode = $state('own');
+	let adapter = $state('');
+	let savedAdapter = $state('');
+	let adapterType = $state('auto');
+	let savedAdapterType = $state('auto');
 	let configError = $state('');
+	const ADAPTERS = [
+		['auto', 'Find it'],
+		['ember', 'Silicon Labs (ember)'],
+		['zstack', 'Texas Instruments (zstack)'],
+		['deconz', 'ConBee (deconz)'],
+		['zigate', 'ZiGate'],
+		['zboss', 'Nordic (zboss)']
+	];
+	const engine = $derived(status?.engine ?? null);
+	const engineWords = $derived(
+		!engine
+			? ''
+			: !engine.delivered
+				? 'Zigbee2MQTT was not delivered: update homeCore and the runtime'
+				: engine.state === 'running'
+					? `Running${engine.version ? `, Zigbee2MQTT ${engine.version}` : ''}`
+					: engine.state === 'starting'
+						? 'Starting'
+						: engine.state === 'failing'
+							? `Keeps stopping: ${engine.problem}`
+							: 'Not started'
+	);
 	async function readConfig() {
 		const c = await hc.config.get();
 		if (!c.ok) return void (configError = `Could not read the plugin's settings: ${c.error}`);
 		configError = '';
 		savedAddress = address = String(c.data?.zigbee?.address ?? '');
 		hasToken = !!c.data?.zigbee?.token;
+		savedMode = mode = c.data?.zigbee?.mode === 'builtin' ? 'builtin' : 'own';
+		savedAdapter = adapter = String(c.data?.zigbee?.adapter ?? '');
+		savedAdapterType = adapterType = String(c.data?.zigbee?.adapter_type ?? 'auto');
 	}
 	$effect(() => {
 		if (hc && admin) void readConfig();
@@ -88,7 +119,10 @@
 			.filter(Boolean);
 	const toggleChoice = (f, c) => set(f, (shown(f) ?? []).includes(c) ? shown(f).filter((x) => x !== c) : [...(shown(f) ?? []), c]);
 	const pending = (s) => s.fields.filter(changed);
-	const count = (s) => (s.id === 'connection' ? Number(address.trim() !== savedAddress || token !== '') : pending(s).length);
+	const count = (s) =>
+		s.id !== 'connection'
+			? pending(s).length
+			: Number(mode !== savedMode || (mode === 'own' ? address.trim() !== savedAddress || token !== '' : adapter.trim() !== savedAdapter || adapterType !== savedAdapterType));
 	const words = (v) => (v === null || v === undefined || v === '' ? 'not set' : Array.isArray(v) ? v.join(', ') || 'none' : typeof v === 'boolean' ? (v ? 'on' : 'off') : String(v));
 
 	let busy = $state('');
@@ -137,11 +171,21 @@
 	}
 	async function saveConnection() {
 		const a = address.trim();
-		if (!a) return void (error = 'Give the address you open Zigbee2MQTT’s page at.');
+		const builtin = mode === 'builtin';
+		if (!builtin && !a) return void (error = 'Give the address you open Zigbee2MQTT’s page at.');
+		if (builtin && !adapter.trim()) return void (error = 'Give the address of the Zigbee adapter, such as 192.168.1.50:6638.');
+		if (builtin && savedMode !== 'builtin') {
+			const ok = await hc.ui.confirm({
+				title: 'Run Zigbee2MQTT in homeCore?',
+				body: 'homeCore starts its own Zigbee2MQTT on the adapter, as a new network: devices paired to another Zigbee2MQTT stay there until they are paired here. An adapter can serve only one Zigbee2MQTT at a time, so stop any other that uses it first.',
+				go: 'Run it here'
+			});
+			if (!ok) return;
+		}
 		busy = 'save';
 		said = '';
 		error = '';
-		const w = await hc.config.patch('zigbee', { address: a, ...(token ? { token } : {}) });
+		const w = await hc.config.patch('zigbee', builtin ? { mode, adapter: adapter.trim(), adapter_type: adapterType } : { mode, address: a, ...(token ? { token } : {}) });
 		if (!w.ok) {
 			busy = '';
 			return void (error = `The address was not saved: ${w.error}`);
@@ -150,7 +194,7 @@
 		busy = '';
 		if (!r.ok) return void (error = `The address is saved, but the plugin did not restart to use it (${r.error}). Restart it from the top of this page.`);
 		token = '';
-		said = 'Saved. The plugin is restarting and connects to that address.';
+		said = builtin ? 'Saved. The plugin is restarting and starts Zigbee2MQTT on that adapter; the first start takes up to a minute.' : 'Saved. The plugin is restarting and connects to that address.';
 		await readConfig();
 	}
 
@@ -270,13 +314,14 @@
 
 				{#if sel.id === 'connection'}
 					<div class="modes">
-						<div class="mode on">
+						<button type="button" class={['mode', { on: mode === 'own' }]} aria-pressed={mode === 'own'} disabled={!admin} onclick={() => (mode = 'own')}>
 							<strong>Use my own</strong><span class="hc-small">homeCore connects to a Zigbee2MQTT you run and manages it from here.</span>
-							<span class={['hc-state', status?.connected ? 'good' : 'bad']}>{status?.connected ? `Connected${status.version ? `, Zigbee2MQTT ${status.version}` : ''}` : status ? `Not connected${status.problem ? `: ${status.problem}` : ''}` : 'Asking the plugin'}</span>
-						</div>
-						<div class="mode off">
-							<strong>Run it here</strong><span class="hc-small">homeCore runs and updates Zigbee2MQTT itself. Not available in this version.</span>
-						</div>
+							{#if savedMode === 'own'}<span class={['hc-state', status?.connected ? 'good' : 'bad']}>{status?.connected ? `Connected${status.version ? `, Zigbee2MQTT ${status.version}` : ''}` : status ? `Not connected${status.problem ? `: ${status.problem}` : ''}` : 'Asking the plugin'}</span>{/if}
+						</button>
+						<button type="button" class={['mode', { on: mode === 'builtin' }]} aria-pressed={mode === 'builtin'} disabled={!admin} onclick={() => (mode = 'builtin')}>
+							<strong>Run it here</strong><span class="hc-small">homeCore runs Zigbee2MQTT itself, on a Zigbee adapter on your network, and keeps it updated when you say.</span>
+							{#if savedMode === 'builtin' && engine}<span class={['hc-state', engine.state === 'running' ? 'good' : engine.state === 'starting' ? '' : 'bad']}>{engineWords}</span>{/if}
+						</button>
 					</div>
 					{#if configError}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{configError}</span></div>{/if}
 					<form
@@ -285,6 +330,22 @@
 							void saveConnection();
 						}}
 					>
+						{#if mode === 'builtin'}
+							<ul class="hc-list">
+								<li class="hc-item set">
+									<span class="hc-item-body">Adapter address<span class="hc-small">The network address of your Zigbee adapter, such as 192.168.1.50:6638. A wired adapter is steadier than one on Wi-Fi.</span></span>
+									<span class="ctl"><input class="hc-input" aria-label="Adapter address" placeholder="192.168.1.50:6638" disabled={!admin} bind:value={adapter} /></span>
+								</li>
+								<li class="hc-item set">
+									<span class="hc-item-body">Adapter type<span class="hc-small">Set it when Zigbee2MQTT cannot tell the adapter’s chip by itself. The SONOFF Dongle Max and other Silicon Labs adapters are ember.</span></span>
+									<span class="ctl"
+										><select class="hc-select" aria-label="Adapter type" disabled={!admin} bind:value={adapterType}
+											>{#each ADAPTERS as [value, label] (value)}<option {value}>{label}</option>{/each}</select
+										></span
+									>
+								</li>
+							</ul>
+						{:else}
 						<ul class="hc-list">
 							<li class="hc-item set">
 								<span class="hc-item-body">Address<span class="hc-small">The address you open Zigbee2MQTT’s page at, such as 192.168.1.20:8080. homeCore connects there; your broker is not used.</span></span>
@@ -295,9 +356,10 @@
 								<span class="ctl"><input class="hc-input" type="password" autocomplete="new-password" aria-label="Token" placeholder={hasToken ? 'Unchanged' : 'None'} disabled={!admin} bind:value={token} /></span>
 							</li>
 						</ul>
+						{/if}
 						{#if admin}
 							<div class="foot">
-								<span class="hc-small">Saving restarts the plugin so it connects to the new address.</span>
+								<span class="hc-small">{mode === 'builtin' ? 'Saving restarts the plugin, which starts Zigbee2MQTT on the adapter.' : 'Saving restarts the plugin so it connects to the new address.'}</span>
 								<button class="hc-btn go" disabled={busy !== '' || !count(sel)}>{busy === 'save' ? 'Saving' : 'Save'}</button>
 							</div>
 						{/if}
@@ -483,9 +545,19 @@
 		border-color: var(--accent);
 		background: radial-gradient(120% 90% at 0% 0%, color-mix(in srgb, var(--accent) 12%, var(--surface)), var(--surface) 60%);
 	}
-	.mode.off {
-		color: var(--ink-muted);
-		border-style: dashed;
+	button.mode {
+		font: inherit;
+		color: inherit;
+		text-align: left;
+		background: var(--surface);
+		cursor: pointer;
+	}
+	button.mode:disabled {
+		cursor: default;
+	}
+	button.mode:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
 	}
 	.set {
 		flex-wrap: wrap;
