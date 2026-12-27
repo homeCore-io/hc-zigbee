@@ -227,6 +227,17 @@
 		error = failed(r) && `The token could not be read: ${failed(r)}`;
 		if (!error) pageToken = r.data.token;
 	}
+	// Zigbee2MQTT's page takes the token in its address and signs in with it.
+	async function openPage() {
+		busy = 'open';
+		error = '';
+		const r = await hc.action('page_token');
+		busy = '';
+		error = failed(r) && `Zigbee2MQTT’s page could not be opened: ${failed(r)}`;
+		if (error) return;
+		if (!r.data.host) return void (error = `The plugin could not tell its own address; open port ${r.data.port} of the machine it runs on and paste the token.`);
+		window.open(`http://${r.data.host}:${r.data.port}/?token=${encodeURIComponent(r.data.token)}`, '_blank', 'noopener,noreferrer');
+	}
 	async function copyToken() {
 		try {
 			await navigator.clipboard.writeText(pageToken);
@@ -371,7 +382,7 @@
 									>
 								</li>
 								<li class="hc-item set">
-									<span class="hc-item-body">Zigbee2MQTT’s own page<span class="hc-small">Everything is here in homeCore, but its own page can be opened to your network too. It asks for a token, shown below once this is saved.</span></span>
+									<span class="hc-item-body">Zigbee2MQTT’s own page<span class="hc-small">Everything is here in homeCore, but its own page can be opened to your network too. Once saved, an administrator opens it from here.</span></span>
 									<span class="ctl"><input type="checkbox" class="hc-switch" aria-label="Open Zigbee2MQTT’s own page" disabled={!admin} bind:checked={page} /></span>
 								</li>
 								{#if page}
@@ -384,18 +395,21 @@
 									<li class="hc-item set">
 										<span class="hc-item-body"
 											>Open it<span class="hc-small"
-												>{#if engine.page.host}<a href={`http://${engine.page.host}:${engine.page.port}/`} target="_blank" rel="noopener noreferrer">http://{engine.page.host}:{engine.page.port}</a>{:else}On port {engine.page.port} of the machine the plugin runs on.{/if}
-												Paste the token when it asks. Anyone holding the token can change the Zigbee network.</span
+												>{engine.page.host ? `It is at http://${engine.page.host}:${engine.page.port}.` : `It is on port ${engine.page.port} of the machine the plugin runs on.`}
+												{admin ? 'Open signs you in, with nothing to type. Show token is for signing in elsewhere; anyone holding it can change the Zigbee network.' : 'An administrator can open it.'}</span
 											></span
 										>
-										<span class="ctl tok">
-											{#if pageToken}
-												<input class="hc-input" readonly aria-label="Token for Zigbee2MQTT’s page" value={pageToken} onfocus={(e) => e.currentTarget.select()} />
-												<button type="button" class="hc-btn small" onclick={copyToken}>Copy</button>
-											{:else if admin}
-												<button type="button" class="hc-btn small" disabled={busy !== ''} onclick={showToken}>{busy === 'token' ? 'Reading' : 'Show token'}</button>
-											{/if}
-										</span>
+										{#if admin}
+											<span class="ctl tok">
+												{#if pageToken}
+													<input class="hc-input" readonly aria-label="Token for Zigbee2MQTT’s page" value={pageToken} onfocus={(e) => e.currentTarget.select()} />
+													<button type="button" class="hc-btn small" onclick={copyToken}>Copy</button>
+												{:else}
+													<button type="button" class="hc-btn small quiet" disabled={busy !== ''} onclick={showToken}>{busy === 'token' ? 'Reading' : 'Show token'}</button>
+												{/if}
+												<button type="button" class="hc-btn small go" disabled={busy !== ''} onclick={openPage}>{busy === 'open' ? 'Opening' : 'Open'}</button>
+											</span>
+										{/if}
 									</li>
 								{/if}
 							</ul>

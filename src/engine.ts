@@ -125,21 +125,26 @@ export function engineVersion(engineDir: string): string | null {
   }
 }
 
-/** The port and token the plugin keeps for its Zigbee2MQTT, made on first use. */
+/**
+ * The port and token for Zigbee2MQTT. The token is made once and kept in the
+ * plugin's own private file, so a browser that signed in to Zigbee2MQTT's page
+ * stays signed in across restarts; it is in no file of Zigbee2MQTT's and in
+ * no backup. The port is any free one, new at each start.
+ */
 export async function linkSecrets(dataDir: string): Promise<{ port: number; token: string }> {
-  const file = join(dataDir, "builtin.json");
-  if (existsSync(file)) {
-    try {
-      const got = JSON.parse(readFileSync(file, "utf8")) as { port?: unknown; token?: unknown };
-      if (typeof got.port === "number" && typeof got.token === "string" && got.token) return { port: got.port, token: got.token };
-    } catch {
-      // Unreadable: made again below. Zigbee2MQTT is told the new ones at its next start.
-    }
+  const file = join(dataDir, "page-token");
+  let token = "";
+  try {
+    token = readFileSync(file, "utf8").trim();
+  } catch {
+    // None yet: made below.
   }
-  const made = { port: await freePort(), token: randomBytes(24).toString("hex") };
-  mkdirSync(dataDir, { recursive: true });
-  writeFileSync(file, JSON.stringify(made), { mode: 0o600 });
-  return made;
+  if (!/^[0-9a-f]{48}$/.test(token)) {
+    token = randomBytes(24).toString("hex");
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(file, `${token}\n`, { mode: 0o600 });
+  }
+  return { port: await freePort(), token };
 }
 
 function freePort(): Promise<number> {

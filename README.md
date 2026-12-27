@@ -75,3 +75,14 @@ against it.
 ## License
 
 MIT or Apache-2.0, at your option.
+
+## Zigbee2MQTT's own page, when homeCore runs it
+
+Off by default: Zigbee2MQTT then listens on the plugin's machine only. Turn on
+**Zigbee2MQTT's own page** in Settings (`page = true`, `page_port`, 8485
+unless changed) and it is served to your network. An administrator opens it
+with **Open** in Settings, which signs them in; **Show token** gives the token
+to paste elsewhere. The token is kept in the plugin's own private file and is
+not in Zigbee2MQTT's configuration.yaml or in a backup; nor is the broker
+password. In a
+runtime container the port must be published.

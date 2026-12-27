@@ -82,12 +82,12 @@ describe("running it", () => {
     return d;
   };
 
-  it("keeps one port and token across starts", async () => {
+  it("keeps one token across starts", async () => {
     const d = scratch();
     const first = await linkSecrets(d);
     expect(first.port).toBeGreaterThan(1024);
     expect(first.token).toHaveLength(48);
-    expect(await linkSecrets(d)).toEqual(first);
+    expect((await linkSecrets(d)).token).toBe(first.token);
   });
 
   it("starts the engine, is reached on its port with its token, and stops it", async () => {

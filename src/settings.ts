@@ -52,7 +52,7 @@ export const CONFIG_DESCRIPTOR = {
         },
         {
           key: "zigbee.page", kind: "toggle", label: "Zigbee2MQTT's own page", default: false,
-          help: "Run in homeCore only: open Zigbee2MQTT's own page to your network. It asks for a token, shown in the plugin's Settings.",
+          help: "Run in homeCore only: open Zigbee2MQTT's own page to your network. An administrator opens it from the plugin's Settings.",
         },
         {
           key: "zigbee.page_port", kind: "number", label: "Page port", default: 8485, min: 1024, max: 65535,

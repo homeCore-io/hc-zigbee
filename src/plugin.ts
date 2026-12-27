@@ -249,6 +249,8 @@ export class ZigbeePlugin extends PluginBase {
       return;
     }
     const secrets = await linkSecrets(z.dataDir);
+    // Left by a build that kept them in a file.
+    rmSync(join(z.dataDir, "builtin.json"), { force: true });
     const token = secrets.token;
     // Opened to the network, the page is on the port the person chose; kept to
     // this machine, on one nobody needs to know.
