@@ -1,0 +1,591 @@
+<svelte:options customElement={{ tag: 'hc-zigbee-settings', props: { host: { type: 'Object' } } }} />
+
+<!-- Zigbee's settings: how homeCore reaches Zigbee2MQTT, and all of
+     Zigbee2MQTT's own settings in groups, read from what it publishes about
+     itself. Each group saves on its own; a change that needs a restart says
+     so, and the restart is one button. -->
+<script>
+	import { adopt, failed } from './lib/zigbee.js';
+
+	let { host: hc } = $props();
+	const me = $host();
+	$effect(() => adopt(me, hc));
+	const admin = $derived(!!(hc?.me.isAdmin || hc?.me.can('plugins:write')));
+
+	// ---- what Zigbee2MQTT says about itself ----
+	let z = $state(null);
+	let readError = $state('');
+	let status = $state(null);
+	async function read() {
+		const [r, st] = await Promise.all([hc.query('z2m_settings'), hc.query('status')]);
+		readError = failed(r);
+		if (!readError) z = r.data;
+		if (!failed(st)) status = st.data;
+	}
+	$effect(() => {
+		if (!hc) return;
+		void read();
+		const t = setInterval(() => void read(), 5000);
+		return () => clearInterval(t);
+	});
+
+	// ---- the plugin's own settings: where Zigbee2MQTT is ----
+	let address = $state('');
+	let token = $state('');
+	let savedAddress = $state('');
+	let hasToken = $state(false);
+	let configError = $state('');
+	async function readConfig() {
+		const c = await hc.config.get();
+		if (!c.ok) return void (configError = `Could not read the plugin's settings: ${c.error}`);
+		configError = '';
+		savedAddress = address = String(c.data?.zigbee?.address ?? '');
+		hasToken = !!c.data?.zigbee?.token;
+	}
+	$effect(() => {
+		if (hc && admin) void readConfig();
+	});
+
+	const GROUPS = [
+		['Set up', ['connection', 'adapter', 'network']],
+		['Behavior', ['availability', 'devices', 'updates', 'logging']],
+		['More', ['broker', 'health', 'homeassistant', 'page', 'other']]
+	];
+	const TINT = { connection: 'a', adapter: 'g', network: 'g', availability: 'g', devices: 'm', updates: 'm', logging: 'm', broker: 'g', health: 'g', homeassistant: 'm', page: 'a', other: 'm' };
+	const sections = $derived([{ id: 'connection', title: 'Connection', lead: 'How homeCore reaches Zigbee.', fields: [] }, ...(z?.sections ?? [])]);
+	const rail = $derived(GROUPS.map(([title, ids]) => ({ title, items: ids.map((id) => sections.find((s) => s.id === id)).filter(Boolean) })).filter((g) => g.items.length));
+	let picked = $state('connection');
+	const sel = $derived(sections.find((s) => s.id === picked) ?? sections[0]);
+
+	// ---- changes, kept per setting until its group is saved ----
+	let changes = $state({});
+	const changed = (f) => f.path in changes;
+	const shown = (f) => (changed(f) ? changes[f.path] : f.value);
+	const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+	function set(f, value) {
+		const next = { ...changes };
+		// Back to what it is set to is no change; a secret left empty is none either.
+		if (f.kind === 'secret' ? value === '' : same(value, f.value)) delete next[f.path];
+		else next[f.path] = value;
+		changes = next;
+		problems = { ...problems, [f.path]: '' };
+	}
+	let problems = $state({});
+	function typedNumber(f, text) {
+		const t = text.trim();
+		if (t === '') return set(f, null);
+		const v = Number(t);
+		if (!Number.isFinite(v)) {
+			changes = { ...changes, [f.path]: t };
+			return void (problems = { ...problems, [f.path]: 'This needs a number.' });
+		}
+		set(f, v);
+	}
+	const lines = (text) =>
+		text
+			.split('\n')
+			.map((l) => l.trim())
+			.filter(Boolean);
+	const toggleChoice = (f, c) => set(f, (shown(f) ?? []).includes(c) ? shown(f).filter((x) => x !== c) : [...(shown(f) ?? []), c]);
+	const pending = (s) => s.fields.filter(changed);
+	const count = (s) => (s.id === 'connection' ? Number(address.trim() !== savedAddress || token !== '') : pending(s).length);
+	const words = (v) => (v === null || v === undefined || v === '' ? 'not set' : Array.isArray(v) ? v.join(', ') || 'none' : typeof v === 'boolean' ? (v ? 'on' : 'off') : String(v));
+
+	let busy = $state('');
+	let said = $state('');
+	let error = $state('');
+	async function save(s) {
+		const mine = pending(s);
+		const bad = mine.find((f) => problems[f.path]);
+		if (bad) return void (error = `${bad.label}: ${problems[bad.path]}`);
+		busy = 'save';
+		said = '';
+		error = '';
+		const r = await hc.action('set_z2m_settings', { changes: Object.fromEntries(mine.map((f) => [f.path, $state.snapshot(changes)[f.path]])) });
+		busy = '';
+		const why = failed(r);
+		if (why) {
+			// The plugin names the setting it refused: put it beside that field.
+			const at = mine.find((f) => why.includes(`${f.label}:`));
+			if (at) problems = { ...problems, [at.path]: why.slice(why.indexOf(`${at.label}:`) + at.label.length + 1).trim() };
+			return void (error = `${s.title} was not saved: ${why}`);
+		}
+		const next = { ...changes };
+		for (const f of mine) delete next[f.path];
+		changes = next;
+		said = r.data?.restart_required ? `${s.title} is saved. It takes effect after Zigbee2MQTT restarts.` : `${s.title} is saved.`;
+		await read();
+	}
+	function undo(s) {
+		const next = { ...changes };
+		for (const f of s.fields) delete next[f.path];
+		changes = next;
+		problems = {};
+		error = '';
+	}
+	async function restart() {
+		const ok = await hc.ui.confirm({ title: 'Restart Zigbee2MQTT now?', body: 'Devices stay paired. Nothing Zigbee can be controlled for about 20 seconds.', go: 'Restart' });
+		if (!ok) return;
+		busy = 'restart';
+		said = '';
+		error = '';
+		const r = await hc.action('restart');
+		busy = '';
+		error = failed(r) && `Zigbee2MQTT did not restart: ${failed(r)}`;
+		if (!error) said = 'Zigbee2MQTT is restarting. This page fills in again when it is back.';
+		await read();
+	}
+	async function saveConnection() {
+		const a = address.trim();
+		if (!a) return void (error = 'Give the address you open Zigbee2MQTT’s page at.');
+		busy = 'save';
+		said = '';
+		error = '';
+		const w = await hc.config.patch('zigbee', { address: a, ...(token ? { token } : {}) });
+		if (!w.ok) {
+			busy = '';
+			return void (error = `The address was not saved: ${w.error}`);
+		}
+		const r = await hc.config.restartPlugin();
+		busy = '';
+		if (!r.ok) return void (error = `The address is saved, but the plugin did not restart to use it (${r.error}). Restart it from the top of this page.`);
+		token = '';
+		said = 'Saved. The plugin is restarting and connects to that address.';
+		await readConfig();
+	}
+
+	// The 2.4 GHz band: Zigbee's channels beside the three Wi-Fi channels most routers use.
+	const CHANNELS = Array.from({ length: 16 }, (_, i) => 11 + i);
+	const WIFI = [
+		{ name: 'Wi-Fi 1', from: 11, to: 14 },
+		{ name: 'Wi-Fi 6', from: 16, to: 19 },
+		{ name: 'Wi-Fi 11', from: 21, to: 24 }
+	];
+	const PREFERRED = [11, 15, 20, 25];
+	const ch = $derived(sel?.fields.find((f) => f.path === 'advanced.channel'));
+</script>
+
+{#snippet field(f)}
+	<li class={['hc-item', 'set', { changed: changed(f) }]}>
+		<span class="hc-item-body"
+			>{f.label}{#if f.restart}<span class="tag">Needs a restart</span>{/if}
+			{#if f.description && f.description.toLowerCase() !== f.label.toLowerCase()}<span class="hc-small">{f.description}</span>{/if}
+			{#if changed(f) && f.kind !== 'secret'}<span class="hc-small was">Now {words(f.value)}</span>{/if}
+			{#if problems[f.path]}<span class="hc-small low" role="alert">{problems[f.path]}</span>{/if}
+		</span>
+		<span class="ctl">
+			{#if f.kind === 'toggle'}
+				<input type="checkbox" class="hc-switch" aria-label={f.label} checked={shown(f) === true} disabled={!admin} onchange={(e) => set(f, e.currentTarget.checked)} />
+			{:else if f.kind === 'choice' && f.choices.length <= 4}
+				<span class="hc-seg" role="group" aria-label={f.label}>
+					{#each f.choices as c (c)}<button type="button" aria-pressed={shown(f) === c} disabled={!admin} onclick={() => set(f, c)}>{c.replaceAll('_', ' ')}</button>{/each}
+				</span>
+			{:else if f.kind === 'choice'}
+				<select class="hc-select" aria-label={f.label} value={shown(f) ?? ''} disabled={!admin} onchange={(e) => set(f, e.currentTarget.value || null)}>
+					{#if f.nullable || shown(f) == null}<option value="">Not set</option>{/if}
+					{#each f.choices as c (c)}<option value={c}>{c.replaceAll('_', ' ')}</option>{/each}
+				</select>
+			{:else if f.kind === 'choices'}
+				<span class="many" role="group" aria-label={f.label}>
+					{#each f.choices as c (c)}<button type="button" class={['hc-chip', { on: (shown(f) ?? []).includes(c) }]} aria-pressed={(shown(f) ?? []).includes(c)} disabled={!admin} onclick={() => toggleChoice(f, c)}>{c}</button>{/each}
+				</span>
+			{:else if f.kind === 'list'}
+				<textarea class="hc-input area" aria-label={f.label} rows="3" placeholder="One per line" disabled={!admin} value={(shown(f) ?? []).join('\n')} onchange={(e) => set(f, lines(e.currentTarget.value))}></textarea>
+			{:else if f.kind === 'secret'}
+				<input class="hc-input" type="password" autocomplete="new-password" aria-label={f.label} placeholder="Unchanged" disabled={!admin} value={changes[f.path] ?? ''} onchange={(e) => set(f, e.currentTarget.value)} />
+			{:else if f.kind === 'number'}
+				<input
+					class="hc-input num"
+					inputmode="decimal"
+					aria-label={f.label}
+					placeholder={f.nullable ? 'Not set' : ''}
+					disabled={!admin}
+					value={shown(f) ?? ''}
+					onchange={(e) => typedNumber(f, e.currentTarget.value)}
+				/>
+			{:else}
+				<input class="hc-input" aria-label={f.label} placeholder={f.nullable ? 'Not set' : ''} disabled={!admin} value={shown(f) ?? ''} onchange={(e) => set(f, e.currentTarget.value.trim() || (f.nullable ? null : ''))} />
+			{/if}
+		</span>
+	</li>
+{/snippet}
+
+<div class="page">
+	{#if readError && !z}
+		<div class="hc-notice bad" role="alert"><span class="hc-notice-text">The plugin didn’t answer: {readError}<span class="hc-small">Trying again every 5 seconds.</span></span></div>
+	{/if}
+	{#if z?.restart_required}
+		<div class="restart" role="status">
+			<span class="hc-notice-text"><strong>Saved changes are waiting for a restart</strong><span class="hc-small">Devices stay paired. Nothing Zigbee can be controlled for about 20 seconds while Zigbee2MQTT restarts.</span></span>
+			{#if admin}<button class="hc-btn go" disabled={busy !== ''} onclick={restart}>{busy === 'restart' ? 'Restarting' : 'Restart now'}</button>{/if}
+		</div>
+	{/if}
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
+	{#if said}<p class="hc-small said" role="status">{said}</p>{/if}
+
+	<div class="cols">
+		<nav class="rail" aria-label="Settings groups">
+			{#each rail as g (g.title)}
+				<span class="hc-eyebrow">{g.title}</span>
+				{#each g.items as s (s.id)}
+					<button type="button" class={['go', { on: sel?.id === s.id }]} aria-current={sel?.id === s.id ? 'true' : undefined} onclick={() => (picked = s.id)}>
+						<i class={['dot', TINT[s.id] ?? 'm']} aria-hidden="true"></i>{s.title}{#if count(s)}<span class="n">{count(s)}</span>{/if}
+					</button>
+				{/each}
+			{/each}
+		</nav>
+
+		{#if sel}
+			<section class="hc-panel">
+				<div class="hc-panel-head">
+					<h2>{sel.title}</h2>
+					<span class="hc-small">{sel.lead}</span>
+				</div>
+
+				{#if sel.id === 'connection'}
+					<div class="modes">
+						<div class="mode on">
+							<strong>Use my own</strong><span class="hc-small">homeCore connects to a Zigbee2MQTT you run and manages it from here.</span>
+							<span class={['hc-state', status?.connected ? 'good' : 'bad']}>{status?.connected ? `Connected${status.version ? `, Zigbee2MQTT ${status.version}` : ''}` : status ? `Not connected${status.problem ? `: ${status.problem}` : ''}` : 'Asking the plugin'}</span>
+						</div>
+						<div class="mode off">
+							<strong>Run it here</strong><span class="hc-small">homeCore runs and updates Zigbee2MQTT itself. Not available in this version.</span>
+						</div>
+					</div>
+					{#if configError}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{configError}</span></div>{/if}
+					<form
+						onsubmit={(e) => {
+							e.preventDefault();
+							void saveConnection();
+						}}
+					>
+						<ul class="hc-list">
+							<li class="hc-item set">
+								<span class="hc-item-body">Address<span class="hc-small">The address you open Zigbee2MQTT’s page at, such as 192.168.1.20:8080. homeCore connects there; your broker is not used.</span></span>
+								<span class="ctl"><input class="hc-input" aria-label="Address" placeholder="192.168.1.20:8080" disabled={!admin} bind:value={address} /></span>
+							</li>
+							<li class="hc-item set">
+								<span class="hc-item-body">Token<span class="hc-small">Only if you set an auth token for Zigbee2MQTT’s page. {hasToken ? 'One is saved; type a new one to replace it.' : 'None is saved.'}</span></span>
+								<span class="ctl"><input class="hc-input" type="password" autocomplete="new-password" aria-label="Token" placeholder={hasToken ? 'Unchanged' : 'None'} disabled={!admin} bind:value={token} /></span>
+							</li>
+						</ul>
+						{#if admin}
+							<div class="foot">
+								<span class="hc-small">Saving restarts the plugin so it connects to the new address.</span>
+								<button class="hc-btn go" disabled={busy !== '' || !count(sel)}>{busy === 'save' ? 'Saving' : 'Save'}</button>
+							</div>
+						{/if}
+					</form>
+				{:else}
+					{#if z && !z.connected}
+						<div class="hc-notice bad"><span class="hc-notice-text">Zigbee2MQTT is not connected<span class="hc-small">These are its settings as last known. They can be changed once it is back.</span></span></div>
+					{/if}
+					{#if sel.id === 'network'}
+						{#if ch}
+							<div class="band">
+								<div class="wifi" aria-hidden="true">
+									{#each WIFI as w (w.name)}<span style:grid-column="{w.from - 10} / {w.to - 9}">{w.name}</span>{/each}
+								</div>
+								<div class="chs" role="group" aria-label="Zigbee channel">
+									{#each CHANNELS as c (c)}
+										<button type="button" class={{ now: ch.value === c, pick: shown(ch) === c, pref: PREFERRED.includes(c) }} aria-pressed={shown(ch) === c} disabled={!admin} onclick={() => set(ch, c)}>{c}</button>
+									{/each}
+								</div>
+								<p class="hc-small">
+									The network is on channel {ch.value}{changed(ch) ? `; channel ${shown(ch)} is chosen and not saved yet` : ''}. Channels under a busy Wi-Fi channel lose messages; 15, 20 and 25 sit between the usual three. Changing channel restarts Zigbee2MQTT, and a few devices
+									may need pairing again.
+								</p>
+							</div>
+						{/if}
+						<p class="hc-small note">The network's key and id are not shown or changed here: a new one means pairing every device again.</p>
+					{/if}
+					<ul class="hc-list">
+						<!-- The channel is chosen on the band above. -->
+						{#each sel.fields.filter((f) => f.path !== 'advanced.channel') as f (f.path)}{@render field(f)}{/each}
+					</ul>
+					{#if admin}
+						<div class="foot">
+							<span class="hc-small"
+								>{pending(sel).length
+									? `${pending(sel).length} ${pending(sel).length === 1 ? 'change' : 'changes'} not saved${pending(sel).some((f) => f.restart) ? ', and a restart is needed after' : ''}`
+									: 'Nothing changed'}</span
+							>
+							<span class="acts">
+								{#if pending(sel).length}<button type="button" class="hc-btn quiet" disabled={busy !== ''} onclick={() => undo(sel)}>Undo</button>{/if}
+								<button class="hc-btn go" disabled={busy !== '' || !pending(sel).length || !z?.connected} onclick={() => save(sel)}>{busy === 'save' ? 'Saving' : 'Save'}</button>
+							</span>
+						</div>
+					{/if}
+				{/if}
+			</section>
+		{/if}
+	</div>
+	{#if z?.skipped?.length}<p class="hc-small">Not on this page, because they have no simple form: {z.skipped.join(', ')}. Change those in Zigbee2MQTT's own file.</p>{/if}
+</div>
+
+<style>
+	.page {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-4);
+	}
+	.hc-notice-text .hc-small,
+	.hc-item-body .hc-small {
+		display: block;
+	}
+	.restart {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: var(--space-3);
+		padding: var(--space-3) var(--space-4);
+		border-radius: var(--r-l);
+		border: 1px solid var(--accent);
+		background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+	}
+	.restart .hc-notice-text {
+		flex: 1 1 260px;
+	}
+	.said {
+		margin: 0;
+	}
+	.cols {
+		display: grid;
+		grid-template-columns: 200px minmax(0, 1fr);
+		gap: var(--space-4);
+		align-items: start;
+	}
+	.rail {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+	}
+	.rail .hc-eyebrow {
+		margin: var(--space-3) 0 var(--space-1) var(--space-3);
+	}
+	.rail .hc-eyebrow:first-child {
+		margin-top: 0;
+	}
+	.rail .go {
+		display: flex;
+		align-items: center;
+		gap: var(--space-3);
+		min-height: var(--control);
+		padding: 0 var(--space-3);
+		border: 0;
+		border-radius: var(--r-m);
+		background: none;
+		color: var(--ink-2);
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	.rail .go:hover {
+		background: var(--surface-2);
+	}
+	.rail .go.on {
+		background: var(--surface-2);
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.dot {
+		flex: none;
+		width: 10px;
+		height: 10px;
+		border-radius: 3px; /* style-guard: data */
+		background: var(--state-media);
+	}
+	.dot.a {
+		background: var(--accent);
+	}
+	.dot.g {
+		background: var(--state-good);
+	}
+	.n {
+		margin-left: auto;
+		min-width: 20px;
+		padding: 0 6px;
+		border-radius: var(--r-pill);
+		background: var(--accent);
+		color: var(--bg);
+		font-size: var(--text-small);
+		font-weight: 700;
+		text-align: center;
+	}
+	.hc-panel {
+		overflow: hidden;
+	}
+	.modes {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+		gap: var(--space-3);
+		padding: var(--space-4);
+	}
+	.mode {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space-2);
+		padding: var(--space-4);
+		border-radius: var(--r-l);
+		border: 1px solid var(--line);
+	}
+	.mode.on {
+		border-color: var(--accent);
+		background: radial-gradient(120% 90% at 0% 0%, color-mix(in srgb, var(--accent) 12%, var(--surface)), var(--surface) 60%);
+	}
+	.mode.off {
+		color: var(--ink-muted);
+		border-style: dashed;
+	}
+	.set {
+		flex-wrap: wrap;
+		align-items: flex-start;
+	}
+	.set.changed {
+		box-shadow: inset 3px 0 0 var(--accent);
+	}
+	.hc-item-body {
+		flex: 1 1 260px;
+	}
+	.ctl {
+		display: flex;
+		justify-content: flex-end;
+		flex: 0 1 260px;
+		min-width: 0;
+	}
+	.ctl .hc-input,
+	.ctl .hc-select {
+		width: 100%;
+	}
+	.ctl .num {
+		max-width: 140px;
+	}
+	.area {
+		height: auto;
+		padding: var(--space-2) var(--space-3);
+		font: inherit;
+		resize: vertical;
+	}
+	.many {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		gap: var(--space-2);
+	}
+	.tag {
+		margin-left: var(--space-2);
+		padding: 1px 8px;
+		border-radius: var(--r-pill);
+		border: 1px solid var(--line-strong);
+		font-size: var(--text-small);
+		color: var(--ink-muted);
+		white-space: nowrap;
+	}
+	.was {
+		color: var(--ink-2);
+		font-weight: 600;
+	}
+	.low {
+		color: var(--state-bad-ink);
+		font-weight: 600;
+	}
+	.foot {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: var(--space-3);
+		padding: var(--space-3) var(--space-4);
+		border-top: 1px solid var(--line);
+	}
+	.acts {
+		display: flex;
+		gap: var(--space-2);
+	}
+	.note {
+		margin: 0;
+		padding: 0 var(--space-4) var(--space-3);
+	}
+
+	/* ---- the band: Zigbee's channels under the usual Wi-Fi ones ---- */
+	.band {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		padding: var(--space-4);
+	}
+	.wifi,
+	.chs {
+		display: grid;
+		grid-template-columns: repeat(16, minmax(0, 1fr));
+		gap: 3px;
+	}
+	.wifi span {
+		padding: 2px 0;
+		border-radius: var(--r-s) var(--r-s) 0 0;
+		background: color-mix(in srgb, var(--state-bad) 22%, transparent);
+		color: var(--ink-2);
+		font-size: var(--text-small);
+		text-align: center;
+		white-space: nowrap;
+		overflow: hidden;
+	}
+	.chs button {
+		min-width: 0;
+		height: var(--control);
+		padding: 0;
+		border-radius: var(--r-s);
+		border: 1px solid var(--line);
+		background: var(--surface-2);
+		color: var(--ink-2);
+		font: inherit;
+		font-variant-numeric: tabular-nums;
+		cursor: pointer;
+	}
+	.chs button.pref {
+		border-color: var(--state-good);
+		color: var(--ink);
+	}
+	.chs button.now {
+		box-shadow: inset 0 -3px 0 var(--state-good);
+	}
+	.chs button.pick {
+		background: var(--accent);
+		border-color: var(--accent);
+		color: var(--bg);
+		font-weight: 700;
+	}
+	.band p {
+		margin: 0;
+	}
+
+	@media (max-width: 760px) {
+		.cols {
+			grid-template-columns: minmax(0, 1fr);
+		}
+		/* The groups in a row that scrolls, in place of the column. */
+		.rail {
+			flex-direction: row;
+			overflow-x: auto;
+			padding-bottom: var(--space-1);
+		}
+		.rail .hc-eyebrow {
+			display: none;
+		}
+		.rail .go {
+			flex: none;
+			white-space: nowrap;
+		}
+		.ctl {
+			flex-basis: 100%;
+			justify-content: flex-start;
+		}
+		.chs {
+			grid-template-columns: repeat(8, minmax(0, 1fr));
+		}
+		.wifi {
+			display: none;
+		}
+	}
+</style>

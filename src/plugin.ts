@@ -13,6 +13,7 @@ import type { Config } from "./config.js";
 import { commandFor, devicesOf, stateOf, type Device, type Z2mDevice, type Z2mState } from "./expose.js";
 import { Z2mLink, type LogLevel } from "./link.js";
 import { parentsOf, scanFrom, scanFromFile, type Scan } from "./network.js";
+import { optionsFor, settingsOf } from "./z2msettings.js";
 import { groupAsDevice, groupKey, groupable } from "./groups.js";
 import { BINDABLE, bindableOf, bindingsOf, endpointsOf, optionsOf, reportingOf, type Group } from "./detail.js";
 import { CONFIG_DESCRIPTOR, CONFIG_SCHEMA } from "./settings.js";
@@ -116,6 +117,12 @@ export const ACTIONS = [
   new Action({
     id: "scan_network", requiresRole: RequiresRole.ADMIN, label: "Scan the network's links", timeoutMs: SCAN_TIMEOUT_MS + 5_000,
     description: "Ask every router which devices it hears. Takes up to a few minutes on a large network and slows it while it runs.",
+  }),
+  new Action({ id: "z2m_settings", requiresRole: RequiresRole.READ_ONLY, label: "Zigbee2MQTT's settings", description: "Zigbee2MQTT's own settings in groups, each with what it is set to and whether a change needs a restart. Passwords and keys are never given." }),
+  new Action({
+    id: "set_z2m_settings", requiresRole: RequiresRole.ADMIN, label: "Change Zigbee2MQTT's settings",
+    description: "Change settings by their path, as z2m_settings lists them: {\"advanced.log_level\": \"debug\"}. Some take effect only after a restart.",
+    params: { type: "object", required: ["changes"], properties: { changes: { type: "object", title: "Settings to change, by path" } } },
   }),
   new Action({ id: "restart", requiresRole: RequiresRole.ADMIN, label: "Restart Zigbee2MQTT", description: "Devices stay paired. Control pauses for about 20 seconds." }),
 ];
@@ -602,6 +609,7 @@ export class ZigbeePlugin extends PluginBase {
     if (action === "network") return this.network();
     if (action === "device") return this.detail(params);
     if (action === "groups") return this.listGroups();
+    if (action === "z2m_settings") return { connected: this.link?.connected ?? false, version: this.info?.version ?? null, restart_required: this.info?.restart_required === true, ...settingsOf(this.info?.config_schema, this.info?.config) };
     const link = this.link;
     if (!link?.connected) throw new Error("Zigbee2MQTT is not connected.");
     if (action === "permit_join") {
@@ -681,6 +689,17 @@ export class ZigbeePlugin extends PluginBase {
         ...(typeof params.change === "number" ? { reportable_change: params.change } : {}),
       }, 30_000);
       return { min, max };
+    }
+    if (action === "set_z2m_settings") {
+      const { sections } = settingsOf(this.info?.config_schema, this.info?.config);
+      const changes = params.changes && typeof params.changes === "object" ? (params.changes as Record<string, unknown>) : {};
+      const options = optionsFor(changes, sections);
+      // Names only: a password is among them.
+      this.log("info", `${who} changed Zigbee2MQTT's settings: ${Object.keys(changes).join(", ")}`);
+      const data = (await link.request("options", { options })) as { restart_required?: unknown } | null;
+      const restart = data?.restart_required === true;
+      if (restart) this.log("info", "Zigbee2MQTT says the change takes effect after it restarts");
+      return { changed: Object.keys(changes), restart_required: restart };
     }
     if (action === "add_group") {
       const name = String(params.name ?? "").trim();

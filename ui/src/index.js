@@ -5,3 +5,4 @@ import './Devices.svelte';
 import './Groups.svelte';
 import './Network.svelte';
 import './Section.svelte';
+import './Settings.svelte';

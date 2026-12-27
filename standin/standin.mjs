@@ -162,7 +162,31 @@ export async function startStandin({ port = 0, token = "", availability = false,
       return reply({ time: p.time });
     }
     if (what === "health_check") return reply({ healthy: true });
-    if (what === "restart") return reply({});
+    if (what === "restart") {
+      info.restart_required = false;
+      reply({});
+      // As a restart does: every client is dropped and connects again.
+      return setTimeout(() => { for (const c of wss.clients) c.terminate(); }, 300);
+    }
+    if (what === "options") {
+      const schemaAt = (path) => path.reduce((n, k) => n?.properties?.[k], info.config_schema);
+      let restart = false;
+      const merge = (into, from, path) => {
+        for (const [k, v] of Object.entries(from)) {
+          const node = schemaAt([...path, k]);
+          if (v && typeof v === "object" && !Array.isArray(v) && node?.properties) merge(into[k] ??= {}, v, [...path, k]);
+          else {
+            // A secret is taken and never said again, as Zigbee2MQTT does.
+            if (/(password|auth_token)$/.test(k)) delete into[k]; else if (v === null) delete into[k]; else into[k] = v;
+            if (node?.requiresRestart || path.some((_, i) => schemaAt(path.slice(0, i + 1))?.requiresRestart)) restart = true;
+          }
+        }
+      };
+      merge(info.config, p.options ?? {}, []);
+      if (restart) info.restart_required = true;
+      all("bridge/info", info);
+      return reply({ restart_required: restart });
+    }
     if (what === "device/rename") {
       const d = find(p.from);
       if (!d) return reply({}, `Device '${p.from}' does not exist`);
