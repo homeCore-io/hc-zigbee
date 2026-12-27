@@ -114,6 +114,7 @@ export async function startStandin({ port = 0, token = "", availability = false,
   named("Desk remote").endpoints = { 1: { clusters: { input: ["genBasic", "genPowerCfg"], output: ["genOnOff", "genLevelCtrl", "genScenes", "genOta"] }, scenes: [], bindings: [toCoordinator("genPowerCfg"), ...["genOnOff", "genLevelCtrl"].map((cluster) => ({ cluster, target: { type: "endpoint", ieee_address: named("Kitchen strip").ieee_address, endpoint: 11 } }))], configured_reportings: [report("genPowerCfg", "batteryPercentageRemaining", 3600, 62000, 0)] } };
   named("Desk remote").definition.options = [{ access: 2, label: "Simulated brightness", name: "simulated_brightness", property: "simulated_brightness", type: "composite", description: "Simulate a brightness value.", features: [] }];
   const groups = [{ id: 1, friendly_name: "Kitchen lights", members: [{ ieee_address: named("Kitchen strip").ieee_address, endpoint: 11 }], scenes: [{ id: 1, name: "Evening" }] }];
+  const groupStates = new Map([[1, { state: "ON", brightness: 152, color_temp: 370 }]]);
   const sensor = captured.find((d) => d.type !== "Coordinator");
   const states = new Map([[sensor.ieee_address, structuredClone(capture[sensor.friendly_name] ?? {})], ...EXTRA.map((d) => [d.ieee_address, structuredClone(d.state)])]);
   const online = new Map(devices.map((d) => [d.ieee_address, true]));
@@ -272,6 +273,7 @@ export async function startStandin({ port = 0, token = "", availability = false,
     send("bridge/info", info);
     send("bridge/devices", devices);
     send("bridge/groups", groups);
+    for (const g of groups) send(g.friendly_name, groupStates.get(g.id) ?? {});
     for (const d of devices) {
       if (d.type === "Coordinator") continue;
       send(d.friendly_name, states.get(d.ieee_address) ?? {});
@@ -286,6 +288,20 @@ export async function startStandin({ port = 0, token = "", availability = false,
       if (m.topic.endsWith("/set")) {
         const d = byName(m.topic.slice(0, -4));
         if (d) set(d, m.payload ?? {});
+        const g = d ? null : groups.find((x) => x.friendly_name === m.topic.slice(0, -4));
+        if (g) {
+          // A group: its scenes are kept with it; anything else goes to every member, and the group says its own state.
+          const { scene_store, scene_remove, scene_recall, ...rest } = m.payload ?? {};
+          if (scene_store) g.scenes = [...g.scenes.filter((x) => x.id !== scene_store.ID), { id: scene_store.ID, name: scene_store.name }];
+          if (scene_remove !== undefined) g.scenes = g.scenes.filter((x) => x.id !== scene_remove);
+          if (scene_store || scene_remove !== undefined) all("bridge/groups", groups);
+          const change = scene_recall !== undefined ? { state: "ON", brightness: 90 } : rest;
+          if (Object.keys(change).length) {
+            for (const mem of g.members) { const md = devices.find((x) => x.ieee_address === mem.ieee_address); if (md && online.get(md.ieee_address) !== false) set(md, change); }
+            groupStates.set(g.id, { ...(groupStates.get(g.id) ?? {}), ...change, ...(change.brightness !== undefined ? { state: "ON" } : {}) });
+            all(g.friendly_name, groupStates.get(g.id));
+          }
+        }
       }
     });
   });

@@ -89,6 +89,8 @@
 				low: lowBattery(d, node),
 				lqi: node?.link_quality ?? null,
 				heard: node?.heard_at ?? node?.last_seen ?? null,
+				// A group is a device with no radio of its own.
+				group: !!net && !node,
 				router: !!node && isRouter(node),
 				rank: rank(d, node),
 				line: chart === 'open' ? null : spark(pts),
@@ -109,6 +111,7 @@
 		{ id: 'remote', label: 'Remotes' },
 		{ id: 'climate', label: 'Climate' },
 		{ id: 'other', label: 'Other' },
+		{ id: 'groups', label: 'Groups' },
 		{ id: 'routers', label: 'Routers' },
 		{ id: 'quiet', label: 'Not answering', bad: true },
 		{ id: 'low', label: 'Low battery', bad: true },
@@ -144,6 +147,7 @@
 				remote: family('remote'),
 				climate: family('climate'),
 				other: family('other'),
+				groups: (r) => r.group,
 				routers: (r) => r.router,
 				quiet: (r) => r.quiet,
 				low: (r) => r.low,
@@ -252,14 +256,18 @@
 </script>
 
 {#snippet meter(r)}
-	<span class="foot">
-		<span class="sig" title={r.lqi === null ? 'Signal not measured yet' : `Signal ${r.lqi} of 255`}>
-			<span class="sbars" aria-hidden="true">{#each [1, 2, 3, 4] as i (i)}<i class={[band(r.lqi), { lit: i <= bars(r.lqi) }]}></i>{/each}</span>
-			{r.lqi ?? 'Not measured'}
+	{#if r.group}
+		<span class="foot"><span>Zigbee group</span><span>Its members switch together</span></span>
+	{:else}
+		<span class="foot">
+			<span class="sig" title={r.lqi === null ? 'Signal not measured yet' : `Signal ${r.lqi} of 255`}>
+				<span class="sbars" aria-hidden="true">{#each [1, 2, 3, 4] as i (i)}<i class={[band(r.lqi), { lit: i <= bars(r.lqi) }]}></i>{/each}</span>
+				{r.lqi ?? 'Not measured'}
+			</span>
+			<span class={{ low: r.low }}>{r.battery === undefined ? 'Mains' : r.low ? `Battery ${Math.round(r.battery)}%, change soon` : `Battery ${Math.round(r.battery)}%`}</span>
+			<span class="when">{r.heard ? ago(r.heard, s?.now) : 'Not heard yet'}</span>
 		</span>
-		<span class={{ low: r.low }}>{r.battery === undefined ? 'Mains' : r.low ? `Battery ${Math.round(r.battery)}%, change soon` : `Battery ${Math.round(r.battery)}%`}</span>
-		<span class="when">{r.heard ? ago(r.heard, s?.now) : 'Not heard yet'}</span>
-	</span>
+	{/if}
 {/snippet}
 
 <div class="page">
@@ -343,7 +351,7 @@
 						<span class="icon"><Kind kind={r.kind} /></span>
 						<span class="who">
 							<button class="name">{r.name}</button>
-							<span class="hc-small">{r.model || kindWords(r.kind)}{r.d.room ? ` · ${r.d.room}` : ''}</span>
+							<span class="hc-small">{r.group ? 'Group' : r.model || kindWords(r.kind)}{r.d.room ? ` · ${r.d.room}` : ''}</span>
 						</span>
 						{#if r.unread}<span class="hc-state bad">Not read</span>{/if}
 					</div>
@@ -408,16 +416,16 @@
 					{#each rows as r (r.id)}
 						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 						<tr onclick={() => open(r)}>
-							<td class="dev"><button class="name">{r.name}</button><span class="hc-small">{[kindWords(r.kind), r.d.room, r.router ? 'Router' : ''].filter(Boolean).join(' · ')}</span></td>
+							<td class="dev"><button class="name">{r.name}</button><span class="hc-small">{[r.group ? 'Group' : kindWords(r.kind), r.d.room, r.router ? 'Router' : ''].filter(Boolean).join(' · ')}</span></td>
 							<td>{#if r.now.tone}<span class="hc-state {r.now.tone}">{r.now.big}</span>{:else}{r.now.big}{/if}{#if r.now.small}<span class="hc-small"> {r.now.small}</span>{/if}</td>
-							<td>{#if r.battery === undefined}<span class="hc-small">Mains</span>{:else}<span class={{ low: r.low }}>{r.low ? `${Math.round(r.battery)}%, change soon` : `${Math.round(r.battery)}%`}</span>{/if}</td>
+							<td>{#if r.group}{:else if r.battery === undefined}<span class="hc-small">Mains</span>{:else}<span class={{ low: r.low }}>{r.low ? `${Math.round(r.battery)}%, change soon` : `${Math.round(r.battery)}%`}</span>{/if}</td>
 							<td
-								>{#if r.lqi === null}<span class="hc-small">Not measured</span>{:else}<span class="sig"
+								>{#if r.group}{:else if r.lqi === null}<span class="hc-small">Not measured</span>{:else}<span class="sig"
 										><span class="sbars" aria-hidden="true">{#each [1, 2, 3, 4] as i (i)}<i class={[band(r.lqi), { lit: i <= bars(r.lqi) }]}></i>{/each}</span>{r.lqi}</span
 									>{/if}</td
 							>
-							<td><span class="hc-small">{r.model || 'Not known'}</span></td>
-							<td class={['end', 'heard', { low: r.quiet }]}>{r.heard ? ago(r.heard, s?.now) : 'Not yet'}</td>
+							<td><span class="hc-small">{r.group ? 'Zigbee group' : r.model || 'Not known'}</span></td>
+							<td class={['end', 'heard', { low: r.quiet }]}>{r.group ? '' : r.heard ? ago(r.heard, s?.now) : 'Not yet'}</td>
 						</tr>
 					{/each}
 				</tbody>

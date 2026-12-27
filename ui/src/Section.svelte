@@ -104,7 +104,15 @@
 	}
 </script>
 
-{#if d || readError}
+{#if d?.group}
+	<section class="zb">
+		<h3 class="hc-section-title">Zigbee group</h3>
+		<p class="hc-small">
+			{d.group.members.length ? `Switches ${d.group.members.join(', ')} in one radio message, so they change together.` : 'Nothing is in this group.'}
+		</p>
+		<div><button class="hc-btn small" onclick={() => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=groups`)}>Manage the group</button></div>
+	</section>
+{:else if d || readError}
 	<section class="zb">
 		<h3 class="hc-section-title">Zigbee</h3>
 		{#if readError && !d}

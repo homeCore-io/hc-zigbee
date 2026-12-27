@@ -2,5 +2,6 @@
 // names: the plugin page (Overview), its devices, and the Network tab's live map.
 import './Page.svelte';
 import './Devices.svelte';
+import './Groups.svelte';
 import './Network.svelte';
 import './Section.svelte';

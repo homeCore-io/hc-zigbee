@@ -13,6 +13,7 @@ import type { Config } from "./config.js";
 import { commandFor, devicesOf, stateOf, type Device, type Z2mDevice, type Z2mState } from "./expose.js";
 import { Z2mLink, type LogLevel } from "./link.js";
 import { parentsOf, scanFrom, scanFromFile, type Scan } from "./network.js";
+import { groupAsDevice, groupKey, groupable } from "./groups.js";
 import { BINDABLE, bindableOf, bindingsOf, endpointsOf, optionsOf, reportingOf, type Group } from "./detail.js";
 import { CONFIG_DESCRIPTOR, CONFIG_SCHEMA } from "./settings.js";
 
@@ -84,6 +85,33 @@ export const ACTIONS = [
     description: "Set the shortest and longest time between reports of one value, and how much it must change. A battery device must be awake.",
     params: { type: "object", required: ["address", "cluster", "attribute", "min", "max"], properties: { address: { type: "string", title: "Zigbee address" }, endpoint: { type: "string", title: "Endpoint" }, cluster: { type: "string" }, attribute: { type: "string" }, min: { type: "integer", title: "Never more often than (s)", minimum: 0, maximum: 65534 }, max: { type: "integer", title: "At least every (s)", minimum: 1, maximum: 65534 }, change: { type: "number", title: "When it changes by" } } },
   }),
+  new Action({ id: "groups", requiresRole: RequiresRole.READ_ONLY, label: "List Zigbee groups", description: "Every group with its members, its scenes, the remotes bound to it, its homeCore device, and the devices that could join it." }),
+  new Action({
+    id: "add_group", requiresRole: RequiresRole.ADMIN, label: "Make a group",
+    description: "A group switches its members in one radio message. It becomes a homeCore device once something that can be switched is in it.",
+    params: { type: "object", required: ["name"], properties: { name: { type: "string", title: "Name", minLength: 1 } } },
+  }),
+  new Action({
+    id: "rename_group", requiresRole: RequiresRole.ADMIN, label: "Rename a group", description: "Its homeCore id does not change.",
+    params: { type: "object", required: ["group", "name"], properties: { group: { type: "string", title: "Group's name" }, name: { type: "string", title: "New name", minLength: 1 } } },
+  }),
+  new Action({
+    id: "remove_group", requiresRole: RequiresRole.ADMIN, label: "Remove a group", description: "Its members stay paired.",
+    params: { type: "object", required: ["group"], properties: { group: { type: "string", title: "Group's name" } } },
+  }),
+  new Action({
+    id: "add_to_group", requiresRole: RequiresRole.ADMIN, label: "Add a device to a group", timeoutMs: 35_000, description: "Lights, plugs, switches and covers can join. A battery device must be awake.",
+    params: { type: "object", required: ["group", "address"], properties: { group: { type: "string", title: "Group's name" }, address: { type: "string", title: "Zigbee address" } } },
+  }),
+  new Action({
+    id: "remove_from_group", requiresRole: RequiresRole.ADMIN, label: "Take a device out of a group", timeoutMs: 35_000, description: "The device stays paired.",
+    params: { type: "object", required: ["group", "address"], properties: { group: { type: "string", title: "Group's name" }, address: { type: "string", title: "Zigbee address" } } },
+  }),
+  new Action({
+    id: "group_scene", requiresRole: RequiresRole.ADMIN, label: "Recall, save or remove a group's scene",
+    description: "Scenes are stored in the members themselves and recalled in one message. Saving stores what the members are set to now.",
+    params: { type: "object", required: ["group", "do"], properties: { group: { type: "string", title: "Group's name" }, do: { type: "string", enum: ["recall", "save", "remove"] }, scene: { type: "integer", title: "Scene number (recall, remove)" }, name: { type: "string", title: "Name (save)" } } },
+  }),
   new Action({ id: "network", requiresRole: RequiresRole.READ_ONLY, label: "The Zigbee network", description: "Every device on the network with its role, signal and when it was last heard, and the links between them from the last scan." }),
   new Action({
     id: "scan_network", requiresRole: RequiresRole.ADMIN, label: "Scan the network's links", timeoutMs: SCAN_TIMEOUT_MS + 5_000,
@@ -121,6 +149,8 @@ export class ZigbeePlugin extends PluginBase {
   /** When each device joined, since the plugin started. */
   private readonly joined = new Map<string, number>();
   private groups: Group[] = [];
+  /** Each group that is a homeCore device, as Zigbee2MQTT would list a device, by its key. */
+  private readonly groupDevs = new Map<string, Z2mDevice>();
   private linkUpAt = 0;
   private readonly startedAt = Date.now();
   private scan: Scan | null = null;
@@ -258,7 +288,9 @@ export class ZigbeePlugin extends PluginBase {
     } else if (what === "devices") {
       this.sync(Array.isArray(payload) ? (payload as Z2mDevice[]) : []);
     } else if (what === "groups") {
-      this.groups = Array.isArray(payload) ? (payload as Group[]) : [];
+      this.groups = Array.isArray(payload) ? (payload as Group[]).filter((g) => typeof g?.id === "number" && typeof g.friendly_name === "string") : [];
+      // Groups are devices too; before the device list has come there is nothing to build them from.
+      if (this.synced) this.rebuild();
     } else if (what === "logging") {
       const p = (payload ?? {}) as { level?: unknown; message?: unknown };
       if (p.level === "error" && typeof p.message === "string") this.onZ2mError(p.message);
@@ -301,10 +333,24 @@ export class ZigbeePlugin extends PluginBase {
     for (const z of list) {
       if (!z?.ieee_address) continue;
       this.z2m.set(z.ieee_address, z);
-      this.byName.set(z.friendly_name, z.ieee_address);
+    }
+    this.rebuild();
+  }
+
+  /** The homeCore devices that Zigbee2MQTT's devices and groups give, registered, changed or forgotten as needed. */
+  private rebuild(): void {
+    this.byName.clear();
+    for (const z of this.z2m.values()) this.byName.set(z.friendly_name, z.ieee_address);
+    this.groupDevs.clear();
+    for (const g of this.groups) {
+      const z = groupAsDevice(g, this.z2m);
+      if (!z) continue;
+      this.groupDevs.set(z.ieee_address, z);
+      // A device and a group cannot share a name in Zigbee2MQTT; if they somehow do, the device keeps its messages.
+      if (!this.byName.has(z.friendly_name)) this.byName.set(z.friendly_name, z.ieee_address);
     }
     const live = new Set<string>();
-    for (const z of this.z2m.values()) {
+    for (const z of [...this.z2m.values(), ...this.groupDevs.values()]) {
       let fresh: Device[];
       try {
         fresh = devicesOf(z, this.idFor);
@@ -321,9 +367,9 @@ export class ZigbeePlugin extends PluginBase {
       }
     }
     for (const id of [...this.devices.keys()]) if (!live.has(id)) this.forget(id);
-    for (const ieee of [...this.states.keys()]) if (!this.z2m.has(ieee)) { this.states.delete(ieee); this.answering.delete(ieee); }
+    for (const ieee of [...this.states.keys()]) if (!this.source(ieee)) { this.states.delete(ieee); this.answering.delete(ieee); }
     if (this.mqttUp) this.reconcileDevices(live);
-    if (!this.synced) this.log("info", `Zigbee2MQTT reports ${Math.max(0, this.z2m.size - 1)} Zigbee device(s), giving ${live.size} homeCore device(s)`);
+    if (!this.synced) this.log("info", `Zigbee2MQTT reports ${Math.max(0, this.z2m.size - 1)} Zigbee device(s)${this.groupDevs.size ? ` and ${this.groupDevs.size} group(s)` : ""}, giving ${live.size} homeCore device(s)`);
     this.synced = true;
     this.refreshNotices();
   }
@@ -338,6 +384,11 @@ export class ZigbeePlugin extends PluginBase {
       this.availability.delete(d.id);
     }
     this.publishChanges(d);
+  }
+
+  /** A Zigbee device, or a group standing as one, by its key. */
+  private source(key: string): Z2mDevice | undefined {
+    return this.z2m.get(key) ?? this.groupDevs.get(key);
   }
 
   private forget(id: string): void {
@@ -375,7 +426,7 @@ export class ZigbeePlugin extends PluginBase {
 
   private publishChanges(d: Device): void {
     if (!this.mqttUp) return;
-    const z = this.z2m.get(d.ieee);
+    const z = this.source(d.ieee);
     if (!z) return;
     const state = stateOf(d, z, this.states.get(d.ieee) ?? {});
     const last = this.published.get(d.id);
@@ -404,7 +455,7 @@ export class ZigbeePlugin extends PluginBase {
 
   private isAvailable(d: Device): boolean {
     if (this.linkLost || this.bridgeOnline === false) return false;
-    const z = this.z2m.get(d.ieee);
+    const z = this.source(d.ieee);
     if (!z || z.interview_state === "FAILED") return false;
     // With the feature off Zigbee2MQTT never says; a device counts as answering.
     return this.availabilityOn ? (this.answering.get(d.ieee) ?? true) : true;
@@ -487,7 +538,7 @@ export class ZigbeePlugin extends PluginBase {
       return this.publishCommandResult(deviceId, false, { code: "invalid", message: "A command is an object: {\"on\": true} or {\"action\": …}." });
     }
     const d = this.devices.get(deviceId);
-    const z = d && this.z2m.get(d.ieee);
+    const z = d && this.source(d.ieee);
     if (!d || !z) {
       this.log("warn", `command for ${deviceId}, which is not a Zigbee device here; dropped`);
       return this.publishCommandResult(deviceId, false, { code: "unavailable", message: "This Zigbee device is not known to the plugin (yet); try again in a moment." });
@@ -550,6 +601,7 @@ export class ZigbeePlugin extends PluginBase {
     if (action === "devices") return { devices: this.listDevices() };
     if (action === "network") return this.network();
     if (action === "device") return this.detail(params);
+    if (action === "groups") return this.listGroups();
     const link = this.link;
     if (!link?.connected) throw new Error("Zigbee2MQTT is not connected.");
     if (action === "permit_join") {
@@ -630,6 +682,51 @@ export class ZigbeePlugin extends PluginBase {
       }, 30_000);
       return { min, max };
     }
+    if (action === "add_group") {
+      const name = String(params.name ?? "").trim();
+      if (!name) throw new Error("Give the group a name.");
+      this.log("info", `${who} made the Zigbee group ${name}`);
+      await link.request("group/add", { friendly_name: name });
+      return { name };
+    }
+    if (action === "rename_group" || action === "remove_group" || action === "add_to_group" || action === "remove_from_group" || action === "group_scene") {
+      const g = this.groups.find((x) => x.friendly_name === params.group);
+      if (!g) throw new Error(`No Zigbee group is called ${JSON.stringify(params.group)}.`);
+      if (action === "rename_group") {
+        const name = String(params.name ?? "").trim();
+        if (!name) throw new Error("Give the new name.");
+        this.log("info", `${who} renamed the Zigbee group ${g.friendly_name} to ${name}`);
+        await link.request("group/rename", { from: g.friendly_name, to: name });
+        return { name };
+      }
+      if (action === "remove_group") {
+        this.log("info", `${who} removed the Zigbee group ${g.friendly_name}; its members stay paired`);
+        await link.request("group/remove", { id: g.friendly_name });
+        return { removed: g.friendly_name };
+      }
+      if (action === "group_scene") {
+        const what = params.do;
+        const scenes = g.scenes ?? [];
+        if (what === "save") {
+          const name = String(params.name ?? "").trim();
+          if (!name) throw new Error("Give the scene a name.");
+          const id = Math.max(0, ...scenes.map((x) => x.id)) + 1;
+          this.log("info", `${who} saved what ${g.friendly_name} is set to as its scene ${name}`);
+          if (!link.send(`${g.friendly_name}/set`, { scene_store: { ID: id, name } })) throw new Error("Zigbee2MQTT is not connected.");
+          return { scene: id, name };
+        }
+        const scene = scenes.find((x) => x.id === params.scene);
+        if (!scene) throw new Error(`${g.friendly_name} has no scene numbered ${JSON.stringify(params.scene)}.`);
+        this.log("info", what === "remove" ? `${who} removed ${g.friendly_name}'s scene ${scene.name}` : `${who} recalled ${g.friendly_name}'s scene ${scene.name}`);
+        if (!link.send(`${g.friendly_name}/set`, what === "remove" ? { scene_remove: scene.id } : { scene_recall: scene.id })) throw new Error("Zigbee2MQTT is not connected.");
+        return { scene: scene.id };
+      }
+      const z = this.known(params.address);
+      if (action === "add_to_group" && !groupable(z)) throw new Error(`${z.friendly_name} cannot be switched, so it cannot be in a group.`);
+      this.log("info", action === "add_to_group" ? `${who} added ${z.friendly_name} to the Zigbee group ${g.friendly_name}` : `${who} took ${z.friendly_name} out of the Zigbee group ${g.friendly_name}`);
+      await link.request(action === "add_to_group" ? "group/members/add" : "group/members/remove", { group: g.friendly_name, device: z.ieee_address }, 30_000);
+      return { group: g.friendly_name, device: z.ieee_address };
+    }
     if (action === "scan_network") {
       // One at a time: a second person pressing Scan waits for the first.
       if (!this.scanning) {
@@ -665,9 +762,34 @@ export class ZigbeePlugin extends PluginBase {
     return z;
   }
 
+  /** Every group, with what the Groups tab draws. */
+  private listGroups(): Record<string, unknown> {
+    const groups = this.groups.map((g) => {
+      const key = groupKey(g.id);
+      const device = [...this.devices.values()].find((d) => d.ieee === key);
+      const members = (g.members ?? []).map((m) => {
+        const z = this.z2m.get(m.ieee_address);
+        const mine = [...this.devices.values()].filter((d) => d.ieee === m.ieee_address);
+        return { address: m.ieee_address, name: z?.friendly_name ?? m.ieee_address, model: [z?.definition?.vendor, z?.definition?.model].filter(Boolean).join(" ") || null, endpoint: m.endpoint, devices: mine.map((d) => ({ id: d.id, name: d.name, kind: d.kind })) };
+      });
+      // The remotes and switches bound to it: they run it without homeCore.
+      const controlled_by: { address: string; name: string }[] = [];
+      for (const z of this.z2m.values()) {
+        const eps = (z as Z2mDevice & { endpoints?: Record<string, { bindings?: { target?: { type?: string; id?: number } }[] }> }).endpoints ?? {};
+        if (Object.values(eps).some((e) => (e.bindings ?? []).some((b) => b.target?.type === "group" && b.target.id === g.id))) controlled_by.push({ address: z.ieee_address, name: z.friendly_name });
+      }
+      return { id: g.id, name: g.friendly_name, device: device ? { id: device.id, kind: device.kind } : null, members, scenes: g.scenes ?? [], controlled_by };
+    });
+    const can_join = [...this.z2m.values()].filter(groupable).map((z) => ({ address: z.ieee_address, name: z.friendly_name, kind: [...this.devices.values()].find((d) => d.ieee === z.ieee_address)?.kind ?? null }));
+    return { connected: this.link?.connected ?? false, groups, can_join };
+  }
+
   /** One device in full, named by its homeCore id or its Zigbee address. */
   private detail(params: Record<string, unknown>): Record<string, unknown> {
     const address = typeof params.address === "string" ? params.address : typeof params.id === "string" ? this.devices.get(params.id)?.ieee : undefined;
+    // A group's own device: who is in it; the Groups tab manages it.
+    const group = this.groups.find((g) => groupKey(g.id) === address);
+    if (group) return { group: { name: group.friendly_name, members: (group.members ?? []).map((m) => this.nameOf(m.ieee_address)) } };
     const z = this.known(address);
     const all = this.network();
     const node = (all.nodes as Record<string, unknown>[]).find((n) => n.address === z.ieee_address) ?? {};
