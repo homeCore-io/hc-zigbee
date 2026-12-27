@@ -1,0 +1,12 @@
+{
+	"host_api": 1,
+	"entry": "index.js",
+	"slots": [
+		{ "slot": "plugin.page", "element": "hc-zigbee-page" },
+		{ "slot": "plugin.devices", "element": "hc-zigbee-devices" },
+		{ "slot": "plugin.settings", "element": "hc-zigbee-settings" },
+		{ "slot": "device.section", "element": "hc-zigbee-section" },
+		{ "slot": "plugin.tab", "element": "hc-zigbee-groups", "id": "groups", "label": "Groups" },
+		{ "slot": "plugin.tab", "element": "hc-zigbee-network", "id": "network", "label": "Network" }
+	]
+}

@@ -2,9 +2,7 @@
 // descriptor the app draws (core/crates/hc-types/src/config_descriptor.rs).
 
 /** Settings read from [zigbee] that the form leaves out, and why. */
-export const NOT_IN_FORM: Record<string, string> = {
-  mode: "only \"own\" works until homeCore can run Zigbee2MQTT itself",
-};
+export const NOT_IN_FORM: Record<string, string> = {};
 
 export const CONFIG_SCHEMA = {
   $schema: "http://json-schema.org/draft-07/schema#",
@@ -17,6 +15,10 @@ export const CONFIG_SCHEMA = {
         mode: { type: "string", enum: ["own", "builtin"], default: "own" },
         address: { type: "string", default: "" },
         token: { type: "string", default: "" },
+        adapter: { type: "string", default: "" },
+        page: { type: "boolean", default: false },
+        page_port: { type: "integer", minimum: 1024, maximum: 65535, default: 8485 },
+        adapter_type: { type: "string", enum: ["auto", "ember", "zstack", "deconz", "zigate", "zboss"], default: "auto" },
       },
     },
   },
@@ -27,6 +29,37 @@ export const CONFIG_DESCRIPTOR = {
   descriptor_version: 1,
   title: "Zigbee",
   sections: [
+    {
+      id: "mode",
+      title: "Where Zigbee2MQTT runs",
+      fields: [
+        {
+          key: "zigbee.mode", kind: "select", label: "Zigbee2MQTT", default: "own",
+          options: [{ value: "own", label: "Use my own" }, { value: "builtin", label: "Run it in homeCore" }],
+          help: "Use one you already run, or have homeCore run it. Run in homeCore, it needs a Zigbee adapter on the network.",
+        },
+        {
+          key: "zigbee.adapter", kind: "text", label: "Adapter address", default: "", placeholder: "192.168.1.50:6638",
+          help: "Run in homeCore only: the address of the network Zigbee adapter.",
+        },
+        {
+          key: "zigbee.adapter_type", kind: "select", label: "Adapter type", default: "auto",
+          options: [
+            { value: "auto", label: "Find it" }, { value: "ember", label: "Silicon Labs (ember)" }, { value: "zstack", label: "Texas Instruments (zstack)" },
+            { value: "deconz", label: "ConBee (deconz)" }, { value: "zigate", label: "ZiGate" }, { value: "zboss", label: "Nordic (zboss)" },
+          ],
+          help: "Run in homeCore only: set it when Zigbee2MQTT cannot tell the adapter's chip by itself.",
+        },
+        {
+          key: "zigbee.page", kind: "toggle", label: "Zigbee2MQTT's own page", default: false,
+          help: "Run in homeCore only: open Zigbee2MQTT's own page to your network. An administrator opens it from the plugin's Settings.",
+        },
+        {
+          key: "zigbee.page_port", kind: "number", label: "Page port", default: 8485, min: 1024, max: 65535,
+          help: "Run in homeCore only: the port Zigbee2MQTT's page is on.",
+        },
+      ],
+    },
     {
       id: "connection",
       title: "Your Zigbee2MQTT",

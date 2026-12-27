@@ -7,6 +7,8 @@
 // `color_temp` in kelvin, `open`, `battery_pct`, …) are converted to it;
 // the rest pass through under Zigbee2MQTT's own name, label and unit.
 
+import { commandFields } from "homecore-plugin-sdk";
+
 export interface Expose {
   type: string;
   name?: string;
@@ -482,9 +484,8 @@ export function commandFor(device: Device, payload: Record<string, unknown>): Pl
   const set: SetPayload = {};
   const ignored: string[] = [];
   const byKey = new Map(device.fields.map((f) => [f.key, f]));
-  for (const [key, value] of Object.entries(payload)) {
-    // homeCore's own notes on the command, not something to set.
-    if (key === "_hc" || key === "correlation_id") continue;
+  // Without homeCore's own notes on the command, which are not something to set.
+  for (const [key, value] of Object.entries(commandFields(payload))) {
     if (key === "action") {
       const a = typeof value === "string" ? device.actions[value] : undefined;
       if (!a) return { set, ignored, error: `${device.name} has no action ${JSON.stringify(value)}${Object.keys(device.actions).length ? `; it has ${Object.keys(device.actions).join(", ")}` : ""}` };

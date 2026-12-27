@@ -1,0 +1,26 @@
+# Tag `v<version>` (the package.json version) to release hc-zigbee
+# (plugin.zigbee) as a homeCore Node.js plugin.
+#
+# The build and the release gate live in hc-scripts: one artifact holding the
+# plugin and every dependency, installed from the lock with no install
+# scripts, refused if anything in it is native, and started against a broker
+# before anything is published. Pure JavaScript, so the same file is listed
+# for x86_64 and aarch64. Zigbee2MQTT is not in it: homeCore delivers that as
+# an engine (package.json `homecore.engines`), built in homeCore-io/interpreters.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: homeCore-io/hc-scripts/.github/workflows/node-release.yml@main
+    with:
+      plugin_dir: .
+      node_version: '24'
+    secrets: inherit

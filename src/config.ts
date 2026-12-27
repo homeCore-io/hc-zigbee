@@ -1,13 +1,18 @@
 // The plugin's config file: homeCore's [homecore] table, and its own [zigbee].
 //
 //   [zigbee]
-//   mode    = "own"                  # "own": a Zigbee2MQTT you run. "builtin" (homeCore runs it) is not built yet.
+//   mode    = "own"                  # "own": a Zigbee2MQTT you run. "builtin": homeCore runs it.
 //   address = "192.168.1.20:8080"    # where you open Zigbee2MQTT's page; ws:// or wss:// may be given
 //   token   = ""                     # only if frontend.auth_token is set in Zigbee2MQTT
+//   adapter      = "192.168.1.50:6638"   # built in: where the Zigbee adapter is (network adapters)
+//   page         = false                 # built in: open Zigbee2MQTT's own page to the network
+//   page_port    = 8485                  # built in: the port that page is on
+//   adapter_type = "auto"                # built in: ember, zstack, deconz, zigate or zboss if it is not found by itself
 
 import { readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parse } from "smol-toml";
+import { ADAPTER_TYPES, adapterPort, type AdapterType } from "./engine.js";
 
 export const PLUGIN_ID = "plugin.zigbee";
 
@@ -23,6 +28,12 @@ export interface ZigbeeSettings {
   /** The web socket to connect to, without the token; empty until an address is set. */
   url: string;
   token: string;
+  /** Built in: the adapter as Zigbee2MQTT wants it (tcp://host:port); empty until set. */
+  adapter: string;
+  adapterType: AdapterType;
+  /** Built in: whether Zigbee2MQTT's own page is open to the network, and its port. */
+  page: boolean;
+  pagePort: number;
   dataDir: string;
 }
 
@@ -64,6 +75,15 @@ export function socketUrl(address: string): string {
   return u.toString();
 }
 
+function adapterTypeOf(v: unknown): AdapterType {
+  if (v === undefined || v === "") return "auto";
+  if (!(ADAPTER_TYPES as readonly unknown[]).includes(v)) throw new Error(`[zigbee] adapter_type must be one of ${ADAPTER_TYPES.join(", ")}`);
+  return v as AdapterType;
+}
+
+/** Where Zigbee2MQTT's own page is served when it is opened to the network. */
+export const DEFAULT_PAGE_PORT = 8485;
+
 export function parseConfig(text: string, path: string): Config {
   const doc = parse(text) as Record<string, unknown>;
   const hc = (doc.homecore ?? {}) as Record<string, unknown>;
@@ -71,7 +91,10 @@ export function parseConfig(text: string, path: string): Config {
   const pluginId = typeof hc.plugin_id === "string" && hc.plugin_id ? hc.plugin_id : PLUGIN_ID;
   const mode = z.mode === undefined ? "own" : z.mode;
   if (mode !== "own" && mode !== "builtin") throw new Error('[zigbee] mode must be "own" or "builtin"');
-  for (const k of ["address", "token"]) if (z[k] !== undefined && typeof z[k] !== "string") throw new Error(`[zigbee] ${k} must be a string`);
+  for (const k of ["address", "token", "adapter", "adapter_type"]) if (z[k] !== undefined && typeof z[k] !== "string") throw new Error(`[zigbee] ${k} must be a string`);
+  if (z.page !== undefined && typeof z.page !== "boolean") throw new Error("[zigbee] page must be true or false");
+  const pagePort = z.page_port === undefined ? DEFAULT_PAGE_PORT : z.page_port;
+  if (typeof pagePort !== "number" || !Number.isInteger(pagePort) || pagePort < 1024 || pagePort > 65535) throw new Error("[zigbee] page_port must be a port from 1024 to 65535");
   return {
     path,
     homecore: {
@@ -84,6 +107,10 @@ export function parseConfig(text: string, path: string): Config {
       mode,
       url: socketUrl((z.address as string | undefined) ?? ""),
       token: (z.token as string | undefined) ?? "",
+      adapter: adapterPort((z.adapter as string | undefined) ?? ""),
+      adapterType: adapterTypeOf(z.adapter_type),
+      page: z.page === true,
+      pagePort,
       dataDir: dataDirFor(path, pluginId),
     },
   };

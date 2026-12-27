@@ -32,5 +32,9 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
-      - run: npm test
+      # Builds the plugin and its screens (ui/dist). Before the tests: one of
+      # them starts the engine launcher from out/.
       - run: npm run build
+      - run: npm test
+      - run: npm test
+        working-directory: ui

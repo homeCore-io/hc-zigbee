@@ -3,8 +3,9 @@
 Zigbee devices in [homeCore](https://github.com/homeCore-io/homeCore), through
 [Zigbee2MQTT](https://www.zigbee2mqtt.io).
 
-Status: early. It connects to a Zigbee2MQTT you run. Running Zigbee2MQTT inside
-homeCore, and the plugin's own screens, are not built yet.
+Status: early. It connects to a Zigbee2MQTT you run, with its own Overview and
+a live map of the network. Running Zigbee2MQTT inside homeCore, and the
+Groups, Settings and device screens, are not built yet.
 
 ## How it works
 
@@ -26,6 +27,25 @@ homeCore ── MQTT ── hc-zigbee ── web socket ── Zigbee2MQTT ─�
 - **Ids** come from the device's Zigbee address (`zigbee.00124b002502f089`),
   never its friendly name, so renaming a device breaks nothing.
 
+## What it does
+
+- **Devices**: every paired device, with its controls, readings, battery and
+  signal; pairing, also by install code; firmware checks and updates.
+- **Groups**: a Zigbee group with something switchable in it is a homeCore
+  device of its members' kind (`zigbee.group<id>`), so three lights dim in one
+  radio message. Members, scenes and the remotes bound to it are managed on
+  the Groups tab.
+- **A device's own page** gets a Zigbee section: signal, its way to the
+  coordinator, the options its model offers, what it works with directly
+  (bindings), how often it reports, and upkeep.
+- **Network**: a live map, and a scan of which device hears which.
+- **Settings**: the connection, every Zigbee2MQTT setting in groups (read
+  from the description Zigbee2MQTT publishes, so new ones appear on their
+  own), restart, and backups kept in the plugin's data folder.
+
+Every one of these is also a plugin action, so homeCore's Assistant and
+automations can use them; `src/plugin.ts` lists them with their parameters.
+
 ## Settings
 
 ```toml
@@ -44,6 +64,7 @@ one that is quiet.
 npm ci
 npm run typecheck && npm test
 npm run standin          # a stand-in Zigbee2MQTT on ws://127.0.0.1:8099/api
+(cd ui && npm ci && npm test && npm run build)   # its screens, into ui/dist
 ```
 
 Never test against a real Zigbee network or house. `standin/standin.mjs` is a
@@ -54,3 +75,13 @@ against it.
 ## License
 
 MIT or Apache-2.0, at your option.
+
+## Zigbee2MQTT's own page, when homeCore runs it
+
+Off by default: Zigbee2MQTT then listens on the plugin's machine only. Turn on
+**Zigbee2MQTT's own page** in Settings (`page = true`, `page_port`, 8485
+unless changed) and it is served to your network. An administrator opens it
+with **Open** in Settings, which signs them in; **Show token** gives the token
+to paste elsewhere. Zigbee2MQTT keeps the token and the broker password in
+its configuration.yaml, as it always does, so they are in its backups too. In a
+runtime container the port must be published.
