@@ -1,0 +1,3 @@
+# Overrides .gitignore here for packing: the built screens (dist/) ship with the plugin.
+node_modules/
+src/
