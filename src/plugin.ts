@@ -1,0 +1,555 @@
+// hc-zigbee: Zigbee devices in homeCore, through Zigbee2MQTT.
+//
+// Zigbee2MQTT is the Zigbee coordinator software: it pairs, keeps every
+// device's state and knows what each model can do. This plugin connects to
+// its web socket (link.ts), turns what it reports into homeCore devices
+// (expose.ts), and sends homeCore's commands back.
+
+import { Action, Capabilities, PluginBase, PluginNotice, RequiresRole, type Caller, type StreamContext } from "homecore-plugin-sdk";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import type { Config } from "./config.js";
+import { commandFor, devicesOf, stateOf, type Device, type Z2mDevice, type Z2mState } from "./expose.js";
+import { Z2mLink, type LogLevel } from "./link.js";
+import { CONFIG_DESCRIPTOR, CONFIG_SCHEMA } from "./settings.js";
+
+/** State that follows a command within this long is reported as its result. */
+const CAUSE_WINDOW_MS = 5_000;
+/** How long a command waits for the device's new state before it is called sent. */
+const CONFIRM_MS = 5_000;
+/** The link down this long before it is a notice and devices show as unavailable. */
+const DOWN_NOTICE_AFTER_MS = 20_000;
+const LEVEL_RANK: Record<string, number> = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
+
+export const ACTIONS = [
+  new Action({ id: "status", requiresRole: RequiresRole.READ_ONLY, label: "Zigbee2MQTT status", description: "Whether Zigbee2MQTT is connected, its version, its adapter and whether pairing is open." }),
+  new Action({ id: "devices", requiresRole: RequiresRole.READ_ONLY, label: "List Zigbee devices", description: "Every device Zigbee2MQTT has: what it is, whether it answers, its signal and battery, and its homeCore devices." }),
+  new Action({
+    id: "permit_join", requiresRole: RequiresRole.ADMIN, label: "Let new devices join",
+    description: "Open pairing for a number of seconds (0 closes it). Put the new device in pairing mode while it is open.",
+    params: { type: "object", properties: { seconds: { type: "integer", title: "Seconds", minimum: 0, maximum: 254, default: 240 }, through: { type: "string", title: "Only through this router (its Zigbee address)" } } },
+  }),
+  new Action({
+    id: "rename_device", requiresRole: RequiresRole.ADMIN, label: "Rename a device",
+    description: "Change a device's name in Zigbee2MQTT. Its homeCore id does not change.",
+    params: { type: "object", required: ["address", "name"], properties: { address: { type: "string", title: "Zigbee address" }, name: { type: "string", title: "New name", minLength: 1 } } },
+  }),
+  new Action({
+    id: "remove_device", requiresRole: RequiresRole.ADMIN, label: "Remove a device",
+    description: "Tell a device to leave the Zigbee network. With force, it is removed even if it does not answer.",
+    params: { type: "object", required: ["address"], properties: { address: { type: "string", title: "Zigbee address" }, force: { type: "boolean", title: "Even if it does not answer", default: false } } },
+  }),
+  new Action({ id: "restart", requiresRole: RequiresRole.ADMIN, label: "Restart Zigbee2MQTT", description: "Devices stay paired. Control pauses for about 20 seconds." }),
+];
+
+interface Waiting { done(ok: boolean, message?: string): void }
+
+export class ZigbeePlugin extends PluginBase {
+  /** What Zigbee2MQTT has, by Zigbee address, and each friendly name's address. */
+  private readonly z2m = new Map<string, Z2mDevice>();
+  private readonly byName = new Map<string, string>();
+  /** Each Zigbee device's state, merged from every message about it. */
+  private readonly states = new Map<string, Z2mState>();
+  private readonly devices = new Map<string, Device>();
+  private readonly published = new Map<string, Record<string, unknown>>();
+  private readonly availability = new Map<string, boolean>();
+  /** Zigbee2MQTT's own word on each device, when its availability feature is on. */
+  private readonly answering = new Map<string, boolean>();
+  private readonly causes = new Map<string, { payload: Record<string, unknown>; until: number }>();
+  private readonly waiting = new Map<string, Waiting[]>();
+  private readonly link: Z2mLink | null;
+  private mqttUp = false;
+  /** Devices are known only once Zigbee2MQTT has listed them; until then reconcile nothing. */
+  private synced = false;
+  private info: Record<string, any> | null = null;
+  private bridgeOnline: boolean | null = null;
+  private downSince: number | null = null;
+  private downWhy = "";
+  private downTimer: NodeJS.Timeout | null = null;
+
+  constructor(private readonly config: Config, private readonly version: string) {
+    super({
+      pluginId: config.homecore.pluginId,
+      brokerHost: config.homecore.brokerHost,
+      brokerPort: config.homecore.brokerPort,
+      password: config.homecore.password,
+    });
+    const z = config.zigbee;
+    this.link = z.mode === "own" && z.url
+      ? new Z2mLink(z.url, z.token, (level, message) => this.log(level, message), {
+        onUp: () => this.onLinkUp(),
+        onDown: (why) => this.onLinkDown(why),
+        onMessage: (topic, payload) => this.onMessage(topic, payload),
+      })
+      : null;
+  }
+
+  log(level: LogLevel, message: string): void {
+    const threshold = this.logLevel ?? "info";
+    if ((LEVEL_RANK[level] ?? 2) >= (LEVEL_RANK[threshold] ?? 2)) {
+      (level === "error" ? console.error : level === "warn" ? console.warn : console.log)(`[${level}] ${message}`);
+    }
+    this.forwardLog(level, message);
+  }
+
+  // ── Lifecycle ──────────────────────────────────────────────────────────────
+
+  start(): void {
+    this.enableLogForwarding("info");
+    mkdirSync(this.config.zigbee.dataDir, { recursive: true });
+    this.enableDevicePersistence(join(this.config.zigbee.dataDir, ".published-device-ids.json"));
+    if (this.config.zigbee.mode === "builtin") {
+      this.log("error", "mode is \"builtin\", which this version cannot do yet: homeCore cannot run Zigbee2MQTT itself. No Zigbee device will appear until mode is \"own\" with the address of a Zigbee2MQTT you run");
+    } else if (!this.link) {
+      this.log("warn", "no Zigbee2MQTT address is set, so there is nothing to connect to; set it in the plugin's Settings");
+    }
+    this.link?.connect();
+    this.run();
+  }
+
+  onConnect(): void {
+    this.mqttUp = true;
+    this.enableManagement({ version: this.version, configPath: this.config.path, capabilities: new Capabilities(ACTIONS, {
+      configSchema: CONFIG_SCHEMA,
+      configDescriptor: CONFIG_DESCRIPTOR,
+    }) });
+    this.publishPluginStatus(this.link?.connected ? "active" : "degraded");
+    // A reconnect: say every device again (core may have restarted).
+    for (const d of this.devices.values()) this.announce(d, true);
+    if (this.synced) this.reconcileDevices(new Set(this.devices.keys()));
+    this.refreshNotices();
+  }
+
+  onStop(): void {
+    if (this.downTimer) clearTimeout(this.downTimer);
+    this.link?.close();
+  }
+
+  // ── The link ───────────────────────────────────────────────────────────────
+
+  private onLinkUp(): void {
+    this.downSince = null;
+    this.downWhy = "";
+    if (this.downTimer) clearTimeout(this.downTimer);
+    this.downTimer = null;
+    if (this.mqttUp) this.publishPluginStatus("active");
+    this.refreshAvailability();
+    this.refreshNotices();
+  }
+
+  private onLinkDown(why: string): void {
+    this.downWhy = why;
+    for (const [ieee, list] of this.waiting) {
+      this.waiting.delete(ieee);
+      for (const w of list) w.done(false, "The connection to Zigbee2MQTT dropped before the device confirmed.");
+    }
+    if (this.downSince !== null) return;
+    this.downSince = Date.now();
+    // A restart that is over in seconds is not worth a notice that comes and goes.
+    this.downTimer = setTimeout(() => {
+      this.downTimer = null;
+      if (this.mqttUp) this.publishPluginStatus("degraded");
+      this.refreshAvailability();
+      this.refreshNotices();
+    }, DOWN_NOTICE_AFTER_MS);
+    this.downTimer.unref?.();
+  }
+
+  /** Down for long enough that nothing can be controlled. */
+  private get linkLost(): boolean {
+    return !this.link?.connected && (this.downSince === null || Date.now() - this.downSince >= DOWN_NOTICE_AFTER_MS);
+  }
+
+  private onMessage(topic: string, payload: unknown): void {
+    if (topic.startsWith("bridge/")) return this.onBridge(topic.slice(7), payload);
+    const direct = this.byName.get(topic);
+    if (direct) return this.onState(direct, (payload ?? {}) as Z2mState);
+    if (topic.endsWith("/availability")) {
+      const ieee = this.byName.get(topic.slice(0, -"/availability".length));
+      if (!ieee) return;
+      const p = payload as { state?: unknown } | string | null;
+      const word = typeof p === "string" ? p : p?.state;
+      this.answering.set(ieee, word === "online");
+      for (const d of this.devices.values()) if (d.ieee === ieee) this.publishAvailabilityOf(d);
+      this.refreshNotices();
+    }
+  }
+
+  private onBridge(what: string, payload: unknown): void {
+    if (what === "state") {
+      const p = payload as { state?: unknown } | string | null;
+      const online = (typeof p === "string" ? p : p?.state) === "online";
+      if (this.bridgeOnline !== online) this.log(online ? "info" : "warn", online ? "Zigbee2MQTT says its Zigbee network is up" : "Zigbee2MQTT says it is offline: its Zigbee adapter is not working, so no device can be reached until it is");
+      this.bridgeOnline = online;
+      this.refreshAvailability();
+      this.refreshNotices();
+    } else if (what === "info") {
+      const first = !this.info;
+      this.info = (payload ?? {}) as Record<string, any>;
+      if (first) this.log("info", `Zigbee2MQTT ${this.info.version ?? "?"} with a ${this.info.coordinator?.type ?? "?"} adapter on channel ${this.info.network?.channel ?? "?"}`);
+      this.refreshAvailability();
+      this.refreshNotices();
+    } else if (what === "devices") {
+      this.sync(Array.isArray(payload) ? (payload as Z2mDevice[]) : []);
+    } else if (what === "logging") {
+      const p = (payload ?? {}) as { level?: unknown; message?: unknown };
+      if (p.level === "error" && typeof p.message === "string") this.onZ2mError(p.message);
+    } else if (what === "event") {
+      const p = (payload ?? {}) as { type?: unknown; data?: { friendly_name?: unknown; status?: unknown } };
+      const name = typeof p.data?.friendly_name === "string" ? p.data.friendly_name : "a device";
+      if (p.type === "device_joined") this.log("info", `${name} joined the Zigbee network; Zigbee2MQTT is reading what it can do`);
+      else if (p.type === "device_leave") this.log("info", `${name} left the Zigbee network`);
+      else if (p.type === "device_interview" && p.data?.status === "failed") this.log("warn", `Zigbee2MQTT could not read what ${name} can do; it will not work until it is paired again or read again`);
+    }
+  }
+
+  /** An error Zigbee2MQTT logged: a command a device did not take says so here. */
+  private onZ2mError(message: string): void {
+    for (const [ieee, list] of this.waiting) {
+      const name = this.z2m.get(ieee)?.friendly_name;
+      if (!name || !message.includes(`'${name}'`)) continue;
+      this.waiting.delete(ieee);
+      for (const w of list) w.done(false, message);
+      return;
+    }
+    this.log("debug", `Zigbee2MQTT: ${message}`);
+  }
+
+  // ── Devices ────────────────────────────────────────────────────────────────
+
+  private readonly idFor = (local: string) => this.deviceId(local);
+
+  private sync(list: Z2mDevice[]): void {
+    this.z2m.clear();
+    this.byName.clear();
+    for (const z of list) {
+      if (!z?.ieee_address) continue;
+      this.z2m.set(z.ieee_address, z);
+      this.byName.set(z.friendly_name, z.ieee_address);
+    }
+    const live = new Set<string>();
+    for (const z of this.z2m.values()) {
+      let fresh: Device[];
+      try {
+        fresh = devicesOf(z, this.idFor);
+      } catch (e) {
+        this.log("warn", `${z.friendly_name} (${z.ieee_address}) cannot be a homeCore device: ${(e as Error).message}; skipped`);
+        continue;
+      }
+      for (const d of fresh) {
+        live.add(d.id);
+        const before = this.devices.get(d.id);
+        this.devices.set(d.id, d);
+        const changed = !before || before.name !== d.name || before.kind !== d.kind || JSON.stringify(before.schema) !== JSON.stringify(d.schema);
+        this.announce(d, changed);
+      }
+    }
+    for (const id of [...this.devices.keys()]) if (!live.has(id)) this.forget(id);
+    for (const ieee of [...this.states.keys()]) if (!this.z2m.has(ieee)) { this.states.delete(ieee); this.answering.delete(ieee); }
+    if (this.mqttUp) this.reconcileDevices(live);
+    if (!this.synced) this.log("info", `Zigbee2MQTT reports ${Math.max(0, this.z2m.size - 1)} Zigbee device(s), giving ${live.size} homeCore device(s)`);
+    this.synced = true;
+    this.refreshNotices();
+  }
+
+  /** Register (when new or changed) and publish state and availability. */
+  private announce(d: Device, register: boolean): void {
+    if (!this.mqttUp) return;
+    if (register) {
+      this.registerDeviceFull(d.id, d.name, { deviceType: d.kind });
+      this.registerDeviceSchema(d.id, d.schema);
+      this.published.delete(d.id);
+      this.availability.delete(d.id);
+    }
+    this.publishChanges(d);
+  }
+
+  private forget(id: string): void {
+    this.devices.delete(id);
+    this.published.delete(id);
+    this.availability.delete(id);
+    this.causes.delete(id);
+    if (this.mqttUp) this.unregisterDevice(id);
+  }
+
+  private onState(ieee: string, patch: Z2mState): void {
+    const merged = { ...(this.states.get(ieee) ?? {}), ...patch };
+    // A press is a moment, not a state: it is published, then cleared, and never kept.
+    const pressed = typeof patch.action === "string" && patch.action !== "";
+    this.states.set(ieee, merged);
+    for (const d of this.devices.values()) {
+      if (d.ieee !== ieee) continue;
+      this.publishChanges(d);
+      if (pressed && d.schema.attributes.action && this.mqttUp) {
+        this.publishStatePartial(d.id, { action: null });
+        this.published.set(d.id, { ...(this.published.get(d.id) ?? {}), action: null });
+      }
+    }
+    if (pressed) delete merged.action;
+    const list = this.waiting.get(ieee);
+    if (list) {
+      this.waiting.delete(ieee);
+      for (const w of list) w.done(true);
+    }
+  }
+
+  private publishChanges(d: Device): void {
+    if (!this.mqttUp) return;
+    const z = this.z2m.get(d.ieee);
+    if (!z) return;
+    const state = stateOf(d, z, this.states.get(d.ieee) ?? {});
+    const last = this.published.get(d.id);
+    const cause = this.causes.get(d.id);
+    const caused = cause && cause.until > Date.now() ? cause.payload : null;
+    if (!last) {
+      if (caused) this.publishStateForCommand(d.id, state, caused, this.pluginId);
+      else this.publishState(d.id, state);
+      this.published.set(d.id, state);
+    } else {
+      const patch: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(state)) if (JSON.stringify(v) !== JSON.stringify(last[k])) patch[k] = v;
+      if (Object.keys(patch).length > 0) {
+        if (caused) this.publishStatePartialForCommand(d.id, patch, caused, this.pluginId);
+        else this.publishStatePartial(d.id, patch);
+      }
+      this.published.set(d.id, { ...last, ...state });
+    }
+    this.publishAvailabilityOf(d);
+  }
+
+  /** Zigbee2MQTT's availability feature: off unless it was turned on there. */
+  private get availabilityOn(): boolean {
+    return this.info?.config?.availability?.enabled === true;
+  }
+
+  private isAvailable(d: Device): boolean {
+    if (this.linkLost || this.bridgeOnline === false) return false;
+    const z = this.z2m.get(d.ieee);
+    if (!z || z.interview_state === "FAILED") return false;
+    // With the feature off Zigbee2MQTT never says; a device counts as answering.
+    return this.availabilityOn ? (this.answering.get(d.ieee) ?? true) : true;
+  }
+
+  private publishAvailabilityOf(d: Device): void {
+    if (!this.mqttUp) return;
+    const up = this.isAvailable(d);
+    if (this.availability.get(d.id) === up) return;
+    this.publishAvailability(d.id, up);
+    this.availability.set(d.id, up);
+  }
+
+  private refreshAvailability(): void {
+    for (const d of this.devices.values()) this.publishAvailabilityOf(d);
+  }
+
+  // ── Notices ────────────────────────────────────────────────────────────────
+
+  private refreshNotices(): void {
+    if (!this.mqttUp) return;
+    const notices: PluginNotice[] = [];
+    const z = this.config.zigbee;
+    if (z.mode === "builtin") {
+      notices.push(PluginNotice.error("builtin_not_ready", "Running Zigbee2MQTT inside homeCore is not available in this version.", {
+        remedy: "Run Zigbee2MQTT yourself for now and enter its address in Settings.",
+      }));
+    } else if (!this.link) {
+      notices.push(PluginNotice.info("no_address", "Zigbee2MQTT's address is not set yet.", {
+        remedy: "In Settings, enter the address you open Zigbee2MQTT's page at, such as 192.168.1.20:8080.",
+      }));
+    } else if (this.linkLost && this.downSince !== null) {
+      notices.push(PluginNotice.error("z2m_unreachable", `Cannot reach Zigbee2MQTT at ${z.url}: ${this.downWhy || "no answer"}. Zigbee devices cannot be controlled until it is back; homeCore keeps trying.`, {
+        remedy: /token/.test(this.downWhy)
+          ? "Check the token in Settings against frontend.auth_token in Zigbee2MQTT."
+          : "Check that Zigbee2MQTT is running, that its page (frontend) is turned on, and that the address in Settings is the one its page opens at.",
+      }));
+    } else if (this.bridgeOnline === false) {
+      notices.push(PluginNotice.error("adapter_down", "Zigbee2MQTT is running, but its Zigbee adapter is not working, so no device can be reached.", {
+        remedy: "Check the adapter's power and cable or network, then Zigbee2MQTT's own log.",
+      }));
+    }
+    if (this.link?.connected && this.synced) {
+      if (this.info?.restart_required) {
+        notices.push(PluginNotice.info("restart_required", "Zigbee2MQTT has settings that take effect after it restarts."));
+      }
+      if (!this.availabilityOn) {
+        notices.push(PluginNotice.info("availability_off", "Zigbee2MQTT is not watching for devices that stop answering, so a dead device looks the same as a quiet one.", {
+          remedy: "Turn on Availability in Zigbee2MQTT's settings, then restart it.",
+        }));
+      }
+      const gone = [...this.z2m.values()].filter((d) => d.type !== "Coordinator" && this.availabilityOn && this.answering.get(d.ieee_address) === false);
+      if (gone.length > 0) {
+        notices.push(PluginNotice.warning("not_answering", gone.length === 1 ? `${gone[0].friendly_name} is not answering.` : `${gone.length} Zigbee devices are not answering: ${gone.slice(0, 4).map((d) => d.friendly_name).join(", ")}${gone.length > 4 ? " and more" : ""}.`, {
+          remedy: "Check power or battery, and that a router (any mains powered Zigbee device) is within range.",
+        }));
+      }
+      const unread = [...this.z2m.values()].filter((d) => d.type !== "Coordinator" && d.interview_state === "FAILED");
+      if (unread.length > 0) {
+        notices.push(PluginNotice.warning("interview_failed", `Zigbee2MQTT could not read what ${unread.map((d) => d.friendly_name).join(", ")} can do.`, {
+          remedy: "Wake the device (press its button) and read it again, or remove it and pair it again.",
+        }));
+      }
+      if (this.z2m.size <= 1) {
+        notices.push(PluginNotice.info("no_devices", "No Zigbee devices are paired yet.", { remedy: "Use \"Let new devices join\", then put the device in pairing mode." }));
+      }
+    }
+    this.notices.set(notices);
+  }
+
+  // ── Commands ───────────────────────────────────────────────────────────────
+
+  onCommand(deviceId: string, payload: Record<string, unknown>): Promise<void> {
+    return this.command(deviceId, payload);
+  }
+
+  private async command(deviceId: string, payload: Record<string, unknown>): Promise<void> {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      this.log("warn", `${deviceId}: a command must be an object, not ${JSON.stringify(payload)}; dropped`);
+      return this.publishCommandResult(deviceId, false, { code: "invalid", message: "A command is an object: {\"on\": true} or {\"action\": …}." });
+    }
+    const d = this.devices.get(deviceId);
+    const z = d && this.z2m.get(d.ieee);
+    if (!d || !z) {
+      this.log("warn", `command for ${deviceId}, which is not a Zigbee device here; dropped`);
+      return this.publishCommandResult(deviceId, false, { code: "unavailable", message: "This Zigbee device is not known to the plugin (yet); try again in a moment." });
+    }
+    const plan = commandFor(d, payload);
+    if (plan.ignored.length) this.log("warn", `${d.name} (${deviceId}): ignoring ${plan.ignored.join(", ")}, which it cannot be set to`);
+    if (plan.error) {
+      this.log("warn", `${d.name} (${deviceId}): ${plan.error}; command dropped`);
+      return this.publishCommandResult(deviceId, false, { code: "invalid", message: plan.error });
+    }
+    this.causes.set(deviceId, { payload, until: Date.now() + CAUSE_WINDOW_MS });
+    const confirmed = this.confirmation(d.ieee);
+    if (!this.link?.send(`${z.friendly_name}/set`, plan.set)) {
+      this.causes.delete(deviceId);
+      this.log("warn", `${d.name} (${deviceId}): Zigbee2MQTT is not connected (${this.downWhy || "connecting"}); command dropped`);
+      return this.publishCommandResult(deviceId, false, { code: "unavailable", message: "Zigbee2MQTT is not connected; try again in a moment." });
+    }
+    const r = await confirmed;
+    if (!r.ok) {
+      this.log("warn", `${d.name} (${deviceId}) did not take ${JSON.stringify(plan.set)}: ${r.message}`);
+      // Say again what it is, so nothing shows the change as made.
+      this.causes.delete(deviceId);
+      this.published.delete(deviceId);
+      this.publishChanges(d);
+      return this.publishCommandResult(deviceId, false, { code: "refused", message: `${d.name} did not take it: ${r.message}` });
+    }
+    const notes = [
+      ...(r.message ? [r.message] : []),
+      ...(plan.ignored.length ? [`Ignored ${plan.ignored.join(", ")}: ${d.name} cannot be set to it.`] : []),
+    ];
+    this.publishCommandResult(deviceId, true, notes.length ? { message: notes.join(" ") } : undefined);
+  }
+
+  /** The device's next state (it took the command), Zigbee2MQTT's error about it, or neither in time. */
+  private confirmation(ieee: string): Promise<{ ok: boolean; message?: string }> {
+    return new Promise((resolve) => {
+      const w: Waiting = {
+        done: (ok, message) => {
+          clearTimeout(timer);
+          resolve({ ok, message });
+        },
+      };
+      const timer = setTimeout(() => {
+        const list = this.waiting.get(ieee)?.filter((x) => x !== w) ?? [];
+        if (list.length) this.waiting.set(ieee, list);
+        else this.waiting.delete(ieee);
+        // Sent, and not refused: a sleeping or slow device confirms later.
+        resolve({ ok: true, message: "Sent; the device has not confirmed yet." });
+      }, CONFIRM_MS);
+      timer.unref?.();
+      this.waiting.set(ieee, [...(this.waiting.get(ieee) ?? []), w]);
+    });
+  }
+
+  // ── Plugin actions ─────────────────────────────────────────────────────────
+
+  async onAction(action: string, params: Record<string, unknown>, _ctx: StreamContext | null, caller?: Caller | null): Promise<unknown> {
+    const who = caller?.username ?? "someone";
+    if (action === "status") return this.status();
+    if (action === "devices") return { devices: this.listDevices() };
+    const link = this.link;
+    if (!link?.connected) throw new Error("Zigbee2MQTT is not connected.");
+    if (action === "permit_join") {
+      const seconds = typeof params.seconds === "number" ? Math.max(0, Math.min(254, Math.round(params.seconds))) : 240;
+      const through = typeof params.through === "string" && params.through ? params.through : undefined;
+      this.log("info", seconds ? `${who} opened Zigbee pairing for ${seconds} s${through ? ` through ${this.nameOf(through)}` : ""}` : `${who} closed Zigbee pairing`);
+      await link.request("permit_join", { time: seconds, ...(through ? { device: through } : {}) });
+      return { seconds };
+    }
+    if (action === "rename_device") {
+      const z = this.known(params.address);
+      const name = String(params.name ?? "").trim();
+      if (!name) throw new Error("Give the new name.");
+      this.log("info", `${who} renamed ${z.friendly_name} (${z.ieee_address}) to ${name}`);
+      await link.request("device/rename", { from: z.ieee_address, to: name });
+      return { name };
+    }
+    if (action === "remove_device") {
+      const z = this.known(params.address);
+      const force = params.force === true;
+      this.log("info", `${who} removed ${z.friendly_name} (${z.ieee_address}) from the Zigbee network${force ? ", without waiting for it to answer" : ""}`);
+      await link.request("device/remove", { id: z.ieee_address, force }, 40_000);
+      return { removed: z.ieee_address };
+    }
+    if (action === "restart") {
+      this.log("info", `${who} restarted Zigbee2MQTT`);
+      await link.request("restart");
+      return { restarting: true };
+    }
+    throw new Error(`hc-zigbee has no action "${action}"`);
+  }
+
+  private known(address: unknown): Z2mDevice {
+    const z = typeof address === "string" ? this.z2m.get(address) : undefined;
+    if (!z || z.type === "Coordinator") throw new Error(`No Zigbee device has the address ${JSON.stringify(address)}.`);
+    return z;
+  }
+
+  private nameOf(address: string): string {
+    return this.z2m.get(address)?.friendly_name ?? address;
+  }
+
+  private status(): Record<string, unknown> {
+    const i = this.info;
+    return {
+      mode: this.config.zigbee.mode,
+      address: this.config.zigbee.url || null,
+      connected: this.link?.connected ?? false,
+      problem: this.link?.connected ? null : (this.downWhy || null),
+      adapter_online: this.bridgeOnline,
+      version: i?.version ?? null,
+      coordinator: i?.coordinator?.type ?? null,
+      channel: i?.network?.channel ?? null,
+      pairing_open: i?.permit_join === true,
+      pairing_ends: i?.permit_join_end ?? null,
+      restart_required: i?.restart_required === true,
+      availability_on: this.availabilityOn,
+      devices: Math.max(0, this.z2m.size - 1),
+    };
+  }
+
+  private listDevices(): Record<string, unknown>[] {
+    return [...this.z2m.values()].filter((z) => z.type !== "Coordinator").map((z) => {
+      const s = this.states.get(z.ieee_address) ?? {};
+      const mine = [...this.devices.values()].filter((d) => d.ieee === z.ieee_address);
+      return {
+        address: z.ieee_address,
+        name: z.friendly_name,
+        vendor: z.definition?.vendor ?? z.manufacturer ?? null,
+        model: z.definition?.model ?? z.model_id ?? null,
+        description: z.definition?.description ?? null,
+        role: z.type,
+        power_source: z.power_source ?? null,
+        supported: z.supported !== false,
+        read: z.interview_state ?? (z.interview_completed ? "SUCCESSFUL" : "PENDING"),
+        disabled: z.disabled === true,
+        answering: mine[0] ? this.isAvailable(mine[0]) : null,
+        link_quality: typeof s.linkquality === "number" ? s.linkquality : null,
+        battery_pct: typeof s.battery === "number" ? s.battery : null,
+        last_seen: s.last_seen ?? null,
+        devices: mine.map((d) => ({ id: d.id, name: d.name, kind: d.kind })),
+      };
+    });
+  }
+}

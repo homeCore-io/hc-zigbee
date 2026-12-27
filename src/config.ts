@@ -1,0 +1,94 @@
+// The plugin's config file: homeCore's [homecore] table, and its own [zigbee].
+//
+//   [zigbee]
+//   mode    = "own"                  # "own": a Zigbee2MQTT you run. "builtin" (homeCore runs it) is not built yet.
+//   address = "192.168.1.20:8080"    # where you open Zigbee2MQTT's page; ws:// or wss:// may be given
+//   token   = ""                     # only if frontend.auth_token is set in Zigbee2MQTT
+
+import { readFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { parse } from "smol-toml";
+
+export const PLUGIN_ID = "plugin.zigbee";
+
+export interface HomecoreSettings {
+  brokerHost: string;
+  brokerPort: number;
+  pluginId: string;
+  password?: string;
+}
+
+export interface ZigbeeSettings {
+  mode: "own" | "builtin";
+  /** The web socket to connect to, without the token; empty until an address is set. */
+  url: string;
+  token: string;
+  dataDir: string;
+}
+
+export interface Config {
+  path: string;
+  homecore: HomecoreSettings;
+  zigbee: ZigbeeSettings;
+}
+
+/** `<root>/plugins/<id>/data` under a runtime (it outlives versions); `data/` beside a config run by hand. */
+export function dataDirFor(configPath: string, pluginId: string): string {
+  const versionDir = dirname(resolve(configPath));
+  const pluginDir = dirname(versionDir);
+  if (basename(pluginDir) === pluginId) return join(pluginDir, "data");
+  return join(versionDir, pluginId === PLUGIN_ID ? "data" : `data-${pluginId.replace(/^plugin\./, "")}`);
+}
+
+/**
+ * The web socket for an address as a person types it: `host:8080`,
+ * `http://host:8080/z2m`, `wss://host/api`. Zigbee2MQTT serves it at `api`
+ * under its page's base path.
+ */
+export function socketUrl(address: string): string {
+  const a = address.trim();
+  if (!a) return "";
+  const withScheme = /^[a-z]+:\/\//i.test(a) ? a : `ws://${a}`;
+  let u: URL;
+  try {
+    u = new URL(withScheme);
+  } catch {
+    throw new Error(`[zigbee] address "${address}" is not an address; give the one you open Zigbee2MQTT's page at, such as 192.168.1.20:8080`);
+  }
+  if (u.protocol === "http:") u.protocol = "ws:";
+  else if (u.protocol === "https:") u.protocol = "wss:";
+  else if (u.protocol !== "ws:" && u.protocol !== "wss:") throw new Error(`[zigbee] address "${address}" must be http, https, ws or wss`);
+  if (!/\/api\/?$/.test(u.pathname)) u.pathname = `${u.pathname.replace(/\/$/, "")}/api`;
+  u.search = "";
+  u.hash = "";
+  return u.toString();
+}
+
+export function parseConfig(text: string, path: string): Config {
+  const doc = parse(text) as Record<string, unknown>;
+  const hc = (doc.homecore ?? {}) as Record<string, unknown>;
+  const z = (doc.zigbee ?? {}) as Record<string, unknown>;
+  const pluginId = typeof hc.plugin_id === "string" && hc.plugin_id ? hc.plugin_id : PLUGIN_ID;
+  const mode = z.mode === undefined ? "own" : z.mode;
+  if (mode !== "own" && mode !== "builtin") throw new Error('[zigbee] mode must be "own" or "builtin"');
+  for (const k of ["address", "token"]) if (z[k] !== undefined && typeof z[k] !== "string") throw new Error(`[zigbee] ${k} must be a string`);
+  return {
+    path,
+    homecore: {
+      brokerHost: typeof hc.broker_host === "string" ? hc.broker_host : (process.env.HC_BROKER_HOST ?? "127.0.0.1"),
+      brokerPort: typeof hc.broker_port === "number" ? hc.broker_port : Number(process.env.HC_BROKER_PORT ?? 1883),
+      pluginId,
+      password: typeof hc.password === "string" ? hc.password : process.env.HC_PLUGIN_PASSWORD,
+    },
+    zigbee: {
+      mode,
+      url: socketUrl((z.address as string | undefined) ?? ""),
+      token: (z.token as string | undefined) ?? "",
+      dataDir: dataDirFor(path, pluginId),
+    },
+  };
+}
+
+export function loadConfig(path: string): Config {
+  return parseConfig(readFileSync(path, "utf8"), path);
+}

@@ -1,0 +1,56 @@
+# hc-zigbee
+
+Zigbee devices in [homeCore](https://github.com/homeCore-io/homeCore), through
+[Zigbee2MQTT](https://www.zigbee2mqtt.io).
+
+Status: early. It connects to a Zigbee2MQTT you run. Running Zigbee2MQTT inside
+homeCore, and the plugin's own screens, are not built yet.
+
+## How it works
+
+```
+homeCore ── MQTT ── hc-zigbee ── web socket ── Zigbee2MQTT ── adapter ── devices
+                    (this plugin)              (yours)
+```
+
+- **Zigbee2MQTT** does the Zigbee work: pairing, each device's state, and what
+  every model can do.
+- **hc-zigbee** connects to the web socket Zigbee2MQTT's own page uses. It gets
+  every device and its last state on connect, then each change as it happens.
+  Your MQTT broker is not used, and nothing changes in your Zigbee2MQTT.
+- **Devices** are built from the feature list Zigbee2MQTT publishes for each
+  device (`exposes`), so a model it learns tomorrow needs no plugin update.
+  Features homeCore has a shared name for are converted (`brightness_pct` 0 to
+  100, `color_temp` in kelvin, `open`, `battery_pct`, …); the rest keep
+  Zigbee2MQTT's name, label and unit.
+- **Ids** come from the device's Zigbee address (`zigbee.00124b002502f089`),
+  never its friendly name, so renaming a device breaks nothing.
+
+## Settings
+
+```toml
+[zigbee]
+address = "192.168.1.20:8080"   # where you open Zigbee2MQTT's page
+token   = ""                    # only if frontend.auth_token is set there
+```
+
+Zigbee2MQTT's page (its `frontend`) must be turned on. Turn on its
+Availability setting too: without it a device that has died looks the same as
+one that is quiet.
+
+## Development
+
+```sh
+npm ci
+npm run typecheck && npm test
+npm run standin          # a stand-in Zigbee2MQTT on ws://127.0.0.1:8099/api
+```
+
+Never test against a real Zigbee network or house. `standin/standin.mjs` is a
+Zigbee2MQTT web socket with virtual devices, seeded from what a real 2.14 sent
+on connect (`standin/capture.json`, network ids removed). The tests run
+against it.
+
+## License
+
+MIT or Apache-2.0, at your option.

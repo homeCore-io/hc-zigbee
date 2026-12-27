@@ -1,0 +1,9 @@
+node_modules/
+out/
+dist/
+*.log
+.DS_Store
+# A run by hand keeps its device list here.
+data/
+logs/
+*.tgz

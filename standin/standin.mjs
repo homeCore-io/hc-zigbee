@@ -1,0 +1,238 @@
+#!/usr/bin/env node
+// A Zigbee2MQTT stand-in: its web socket, with virtual devices, so hc-zigbee
+// is never tested against a real Zigbee network. Development only; not part
+// of the artifact.
+//
+//   node standin/standin.mjs [--port 8099] [--token SECRET] [--availability]
+//
+// It starts from what a real Zigbee2MQTT 2.14 sent on connect (capture.json:
+// bridge info with its settings schema, one SONOFF sensor) and adds a color
+// light, a metering plug, a door sensor, a remote and a two-gang switch.
+// `<name>/set` changes a device the way the real thing would, and the usual
+// `bridge/request/…` are answered. Change a reading while it runs with a JSON
+// line on stdin:
+//
+//   {"device": "Front door", "contact": false}
+//   {"device": "Desk remote", "action": "on"}
+//   {"device": "Hall plug", "availability": "offline"}
+//   {"device": "Hall plug", "refuse": true}        the next set fails, as a device out of reach does
+
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { WebSocketServer } from "ws";
+
+const num = (name, property, unit, extra = {}) => ({ access: 1, label: name[0].toUpperCase() + name.slice(1), name, property, type: "numeric", unit, ...extra });
+const LQI = num("linkquality", "linkquality", "lqi", { category: "diagnostic", value_max: 255, value_min: 0 });
+const onOff = (property = "state", endpoint) => ({ access: 7, label: "State", name: "state", property, type: "binary", value_off: "OFF", value_on: "ON", value_toggle: "TOGGLE", ...(endpoint ? { endpoint } : {}) });
+
+const EXTRA = [
+  {
+    ieee_address: "0x0017880100000001", friendly_name: "Kitchen strip", type: "Router", power_source: "Mains (single phase)",
+    manufacturer: "Signify", model_id: "LCL001", software_build_id: "1.93.11",
+    definition: {
+      vendor: "Philips", model: "8718699703424", description: "Hue white and color ambiance LightStrip plus", supports_ota: true,
+      exposes: [{
+        type: "light", features: [
+          onOff(),
+          { access: 7, label: "Brightness", name: "brightness", property: "brightness", type: "numeric", value_max: 254, value_min: 0 },
+          { access: 7, label: "Color temp", name: "color_temp", property: "color_temp", type: "numeric", unit: "mired", value_max: 500, value_min: 150 },
+          { access: 7, label: "Color (X/Y)", name: "color_xy", property: "color", type: "composite", features: [{ name: "x", property: "x", type: "numeric" }, { name: "y", property: "y", type: "numeric" }] },
+          { access: 7, label: "Color (HS)", name: "color_hs", property: "color", type: "composite", features: [] },
+        ],
+      }, { access: 7, label: "Power-on behavior", name: "power_on_behavior", property: "power_on_behavior", type: "enum", values: ["off", "on", "toggle", "previous"], category: "config" }, LQI],
+    },
+    state: { state: "ON", brightness: 152, color_mode: "color_temp", color_temp: 370, color: { x: 0.45, y: 0.41 }, power_on_behavior: "previous", linkquality: 221 },
+  },
+  {
+    ieee_address: "0x00124b0000000002", friendly_name: "Hall plug", type: "Router", power_source: "Mains (single phase)",
+    manufacturer: "SONOFF", model_id: "S31ZB",
+    definition: {
+      vendor: "SONOFF", model: "S31ZB", description: "Zigbee smart plug (US version)",
+      exposes: [{ type: "switch", features: [onOff()] }, num("power", "power", "W"), num("energy", "energy", "kWh"), num("voltage", "voltage", "V"), num("current", "current", "A"), LQI],
+    },
+    state: { state: "OFF", power: 0, energy: 12.5, voltage: 121, current: 0, linkquality: 168 },
+  },
+  {
+    ieee_address: "0x00158d0000000003", friendly_name: "Front door", type: "EndDevice", power_source: "Battery",
+    manufacturer: "LUMI", model_id: "lumi.sensor_magnet.aq2",
+    definition: {
+      vendor: "Aqara", model: "MCCGQ11LM", description: "Door and window sensor",
+      exposes: [
+        num("battery", "battery", "%", { category: "diagnostic", value_max: 100, value_min: 0 }),
+        { access: 1, label: "Contact", name: "contact", property: "contact", type: "binary", value_off: true, value_on: false },
+        num("device_temperature", "device_temperature", "°C", { category: "diagnostic" }), LQI,
+      ],
+    },
+    state: { contact: true, battery: 97, device_temperature: 22, linkquality: 118 },
+  },
+  {
+    ieee_address: "0x000b57fffe000004", friendly_name: "Desk remote", type: "EndDevice", power_source: "Battery",
+    manufacturer: "IKEA of Sweden", model_id: "Remote Control N2",
+    definition: {
+      vendor: "IKEA", model: "E2001/E2002", description: "STYRBAR remote control",
+      exposes: [
+        num("battery", "battery", "%", { category: "diagnostic", value_max: 100, value_min: 0 }),
+        { access: 1, label: "Action", name: "action", property: "action", type: "enum", values: ["on", "off", "brightness_move_up", "brightness_stop", "arrow_left_click", "arrow_right_click"] }, LQI,
+      ],
+    },
+    state: { battery: 74, linkquality: 131 },
+  },
+  {
+    ieee_address: "0xa4c1380000000005", friendly_name: "Garage switch", type: "Router", power_source: "Mains (single phase)",
+    manufacturer: "_TZ3000_test", model_id: "TS0012",
+    definition: {
+      vendor: "Tuya", model: "TS0012", description: "Smart light switch, 2 gang",
+      exposes: [{ type: "switch", endpoint: "left", features: [onOff("state_left", "left")] }, { type: "switch", endpoint: "right", features: [onOff("state_right", "right")] }, LQI],
+    },
+    state: { state_left: "OFF", state_right: "ON", linkquality: 140 },
+  },
+];
+
+/** Start the stand-in. Returns `{port, url, close(), say(line), devices}`. */
+export async function startStandin({ port = 0, token = "", availability = false, quiet = true } = {}) {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const capture = JSON.parse(readFileSync(join(here, "capture.json"), "utf8"));
+  const info = structuredClone(capture["bridge/info"]);
+  info.config.availability.enabled = availability;
+  const captured = capture["bridge/devices"];
+  const devices = [...structuredClone(captured), ...EXTRA.map(({ state: _s, ...d }) => ({ disabled: false, interview_completed: true, interview_state: "SUCCESSFUL", interviewing: false, supported: true, network_address: 1, endpoints: {}, ...structuredClone(d) }))];
+  const sensor = captured.find((d) => d.type !== "Coordinator");
+  const states = new Map([[sensor.ieee_address, structuredClone(capture[sensor.friendly_name] ?? {})], ...EXTRA.map((d) => [d.ieee_address, structuredClone(d.state)])]);
+  const online = new Map(devices.map((d) => [d.ieee_address, true]));
+  const refuse = new Set();
+  const say = (...a) => { if (!quiet) console.log(...a); };
+
+  const http = createServer((_req, res) => { res.writeHead(404); res.end(); });
+  const wss = new WebSocketServer({ noServer: true });
+  http.on("upgrade", (req, socket, head) => {
+    const u = new URL(req.url ?? "/", "http://x");
+    if (!u.pathname.endsWith("/api")) { socket.write("HTTP/1.1 404 Not Found\r\n\r\n"); return socket.destroy(); }
+    if (token && u.searchParams.get("token") !== token) { socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); return socket.destroy(); }
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws));
+  });
+
+  const all = (topic, payload) => { const m = JSON.stringify({ topic, payload }); for (const c of wss.clients) if (c.readyState === 1) c.send(m); };
+  const byName = (name) => devices.find((d) => d.friendly_name === name && d.type !== "Coordinator");
+  const find = (id) => devices.find((d) => d.type !== "Coordinator" && (d.ieee_address === id || d.friendly_name === id));
+  const publish = (d) => all(d.friendly_name, states.get(d.ieee_address) ?? {});
+
+  function set(d, payload) {
+    if (refuse.delete(d.ieee_address) || online.get(d.ieee_address) === false) {
+      return all("bridge/logging", { level: "error", message: `z2m: Publish 'set' 'state' to '${d.friendly_name}' failed: 'ZCL command 0x${d.ieee_address.slice(2)}/1 genOnOff.on({}) failed (Delivery failed)'`, namespace: "z2m" });
+    }
+    const s = states.get(d.ieee_address) ?? {};
+    for (const [k, v] of Object.entries(payload)) {
+      if (k === "transition") continue;
+      if (/^state/.test(k) && v === "TOGGLE") s[k] = s[k] === "ON" ? "OFF" : "ON";
+      else if (k === "brightness") { s.brightness = v; s.state = "ON"; }
+      else if (k === "color_temp") { s.color_temp = v; s.color_mode = "color_temp"; s.state = "ON"; }
+      else if (k === "color") { s.color = v; s.color_mode = "xy"; s.state = "ON"; }
+      else s[k] = v;
+    }
+    if (typeof s.power === "number" && "state" in payload) s.power = s.state === "ON" ? 38 : 0;
+    states.set(d.ieee_address, s);
+    publish(d);
+  }
+
+  function request(what, p) {
+    const reply = (data, error) => all(`bridge/response/${what}`, { data: data ?? {}, status: error ? "error" : "ok", ...(error ? { error } : {}), ...(p.transaction !== undefined ? { transaction: p.transaction } : {}) });
+    if (what === "permit_join") {
+      info.permit_join = p.time > 0;
+      if (p.time > 0) info.permit_join_end = Date.now() + p.time * 1000; else delete info.permit_join_end;
+      all("bridge/info", info);
+      return reply({ time: p.time });
+    }
+    if (what === "health_check") return reply({ healthy: true });
+    if (what === "restart") return reply({});
+    if (what === "device/rename") {
+      const d = find(p.from);
+      if (!d) return reply({}, `Device '${p.from}' does not exist`);
+      if (byName(p.to)) return reply({}, `friendly_name '${p.to}' is already in use`);
+      d.friendly_name = p.to;
+      all("bridge/devices", devices);
+      reply({ from: p.from, to: p.to, homeassistant_rename: false });
+      return publish(d);
+    }
+    if (what === "device/remove") {
+      const d = find(p.id);
+      if (!d) return reply({}, `Device '${p.id}' does not exist`);
+      if (online.get(d.ieee_address) === false && !p.force) return reply({}, `Failed to remove device '${d.friendly_name}' (no response)`);
+      devices.splice(devices.indexOf(d), 1);
+      states.delete(d.ieee_address);
+      all("bridge/devices", devices);
+      return reply({ id: p.id, block: false, force: !!p.force });
+    }
+    reply({}, `the stand-in does not answer ${what}`);
+  }
+
+  wss.on("connection", (ws) => {
+    const send = (topic, payload) => ws.send(JSON.stringify({ topic, payload }));
+    send("bridge/state", { state: "online" });
+    send("bridge/info", info);
+    send("bridge/devices", devices);
+    send("bridge/groups", []);
+    for (const d of devices) {
+      if (d.type === "Coordinator") continue;
+      send(d.friendly_name, states.get(d.ieee_address) ?? {});
+      if (availability) send(`${d.friendly_name}/availability`, { state: online.get(d.ieee_address) ? "online" : "offline" });
+    }
+    ws.on("message", (raw) => {
+      let m;
+      try { m = JSON.parse(String(raw)); } catch { return; }
+      say("<", m.topic, JSON.stringify(m.payload));
+      if (typeof m.topic !== "string") return;
+      if (m.topic.startsWith("bridge/request/")) return request(m.topic.slice(15), m.payload ?? {});
+      if (m.topic.endsWith("/set")) {
+        const d = byName(m.topic.slice(0, -4));
+        if (d) set(d, m.payload ?? {});
+      }
+    });
+  });
+
+  /** A JSON line as on stdin: a reading changes, a device drops off, the next set fails. */
+  function line(text) {
+    const m = JSON.parse(text);
+    const d = byName(m.device);
+    if (!d) throw new Error(`no device called ${m.device}`);
+    const { device: _d, availability: a, refuse: r, ...patch } = m;
+    if (r) refuse.add(d.ieee_address);
+    if (a) {
+      online.set(d.ieee_address, a === "online");
+      all(`${d.friendly_name}/availability`, { state: a });
+    }
+    if (Object.keys(patch).length) {
+      const s = { ...(states.get(d.ieee_address) ?? {}), ...patch };
+      // A press is published once and not kept, as Zigbee2MQTT does.
+      all(d.friendly_name, s);
+      delete s.action;
+      states.set(d.ieee_address, s);
+    }
+  }
+
+  await new Promise((resolve) => http.listen(port, "127.0.0.1", resolve));
+  const at = http.address().port;
+  return {
+    port: at, url: `ws://127.0.0.1:${at}/api`, devices, say: line,
+    /** Drop every client, as a restart does. */
+    drop: () => { for (const c of wss.clients) c.terminate(); },
+    close: () => new Promise((resolve) => { for (const c of wss.clients) c.terminate(); wss.close(); http.close(() => resolve()); }),
+  };
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  const arg = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
+  const s = await startStandin({ port: Number(arg("--port") ?? 8099), token: arg("--token") ?? "", availability: process.argv.includes("--availability"), quiet: false });
+  console.log(`Zigbee2MQTT stand-in on ${s.url} with ${s.devices.length - 1} devices. JSON lines on stdin change readings.`);
+  process.stdin.setEncoding("utf8");
+  let buffer = "";
+  process.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    for (let i; (i = buffer.indexOf("\n")) >= 0; buffer = buffer.slice(i + 1)) {
+      const text = buffer.slice(0, i).trim();
+      if (!text) continue;
+      try { s.say(text); } catch (e) { console.error(`not done: ${e.message}`); }
+    }
+  });
+}
