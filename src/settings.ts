@@ -16,6 +16,8 @@ export const CONFIG_SCHEMA = {
         address: { type: "string", default: "" },
         token: { type: "string", default: "" },
         adapter: { type: "string", default: "" },
+        page: { type: "boolean", default: false },
+        page_port: { type: "integer", minimum: 1024, maximum: 65535, default: 8485 },
         adapter_type: { type: "string", enum: ["auto", "ember", "zstack", "deconz", "zigate", "zboss"], default: "auto" },
       },
     },
@@ -47,6 +49,14 @@ export const CONFIG_DESCRIPTOR = {
             { value: "deconz", label: "ConBee (deconz)" }, { value: "zigate", label: "ZiGate" }, { value: "zboss", label: "Nordic (zboss)" },
           ],
           help: "Run in homeCore only: set it when Zigbee2MQTT cannot tell the adapter's chip by itself.",
+        },
+        {
+          key: "zigbee.page", kind: "toggle", label: "Zigbee2MQTT's own page", default: false,
+          help: "Run in homeCore only: open Zigbee2MQTT's own page to your network. It asks for a token, shown in the plugin's Settings.",
+        },
+        {
+          key: "zigbee.page_port", kind: "number", label: "Page port", default: 8485, min: 1024, max: 65535,
+          help: "Run in homeCore only: the port Zigbee2MQTT's page is on.",
         },
       ],
     },

@@ -22,6 +22,8 @@ process.stdin.on("end", () => {
 process.stdin.resume();
 
 // As if it had been run directly.
+// What it writes (the network key, its database, backups) is for this user only.
+process.umask(0o077);
 process.argv = [process.argv[0], entry];
 const loaded = (await import(pathToFileURL(entry).href)) as { start?: unknown; default?: { start?: unknown } };
 // Run directly, Zigbee2MQTT's index.js starts itself; loaded from here it only

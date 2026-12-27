@@ -14,7 +14,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +36,8 @@ export interface EngineSettings {
   /** The loopback port its web socket listens on, and the token that opens it. */
   port: number;
   token: string;
+  /** Whether its own page is open to the network, not this machine alone. */
+  open?: boolean;
 }
 
 /** The adapter's address as Zigbee2MQTT wants it: a bare `host:port` is a network adapter. */
@@ -70,7 +72,6 @@ export function firstConfig(s: EngineSettings): string {
     "  enabled: true",
     "  host: 127.0.0.1",
     `  port: ${s.port}`,
-    "  disable_ui_serving: true",
     "availability:",
     "  enabled: true",
     "homeassistant:",
@@ -102,9 +103,12 @@ export function engineEnv(s: EngineSettings): Record<string, string> {
     ZIGBEE2MQTT_CONFIG_MQTT_USER: s.broker.user,
     ZIGBEE2MQTT_CONFIG_MQTT_CLIENT_ID: `${s.broker.user}.zigbee2mqtt`,
     ZIGBEE2MQTT_CONFIG_SERIAL_PORT: s.adapter,
-    ZIGBEE2MQTT_CONFIG_FRONTEND_HOST: "127.0.0.1",
+    ZIGBEE2MQTT_CONFIG_FRONTEND_HOST: s.open ? "0.0.0.0" : "127.0.0.1",
     ZIGBEE2MQTT_CONFIG_FRONTEND_PORT: String(s.port),
     ZIGBEE2MQTT_CONFIG_FRONTEND_AUTH_TOKEN: s.token,
+    // Its page stays served (on this machine only). With the page off,
+    // Zigbee2MQTT 2.14 opens its web socket without checking the token at all.
+    ZIGBEE2MQTT_CONFIG_FRONTEND_DISABLE_UI_SERVING: "false",
   };
   if (s.broker.password) env.ZIGBEE2MQTT_CONFIG_MQTT_PASSWORD = s.broker.password;
   if (s.adapterType !== "auto") env.ZIGBEE2MQTT_CONFIG_SERIAL_ADAPTER = s.adapterType;
@@ -186,7 +190,9 @@ export class Engine {
 
   start(): void {
     const s = this.settings;
-    mkdirSync(s.dataDir, { recursive: true });
+    // Only this plugin may read it: Zigbee2MQTT keeps the network key here.
+    mkdirSync(s.dataDir, { recursive: true, mode: 0o700 });
+    chmodSync(s.dataDir, 0o700);
     const file = join(s.dataDir, "configuration.yaml");
     if (!existsSync(file)) {
       writeFileSync(file, firstConfig(s), { mode: 0o600 });

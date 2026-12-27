@@ -40,7 +40,7 @@ describe("what Zigbee2MQTT is started with", () => {
     expect(text).toContain('port: "tcp://192.168.1.50:6638"');
     expect(text).toContain("adapter: ember");
     expect(text).toContain("network_key: GENERATE");
-    expect(text).toContain("disable_ui_serving: true");
+    expect(text).not.toContain("disable_ui_serving");
     expect(text).toMatch(/availability:\n  enabled: true/);
     expect(text).not.toContain("s3cret");
     expect(text).not.toContain("t0k3n-secret");
@@ -52,9 +52,10 @@ describe("what Zigbee2MQTT is started with", () => {
       ZIGBEE2MQTT_DATA: "/data/z", Z2M_ONBOARD_NO_SERVER: "1",
       ZIGBEE2MQTT_CONFIG_MQTT_SERVER: "mqtt://10.0.0.2:1883", ZIGBEE2MQTT_CONFIG_MQTT_USER: "plugin.zigbee", ZIGBEE2MQTT_CONFIG_MQTT_PASSWORD: "s3cret",
       ZIGBEE2MQTT_CONFIG_SERIAL_PORT: "tcp://192.168.1.50:6638", ZIGBEE2MQTT_CONFIG_SERIAL_ADAPTER: "ember",
-      ZIGBEE2MQTT_CONFIG_FRONTEND_HOST: "127.0.0.1", ZIGBEE2MQTT_CONFIG_FRONTEND_PORT: "41234", ZIGBEE2MQTT_CONFIG_FRONTEND_AUTH_TOKEN: "t0k3n-secret",
+      ZIGBEE2MQTT_CONFIG_FRONTEND_HOST: "127.0.0.1", ZIGBEE2MQTT_CONFIG_FRONTEND_PORT: "41234", ZIGBEE2MQTT_CONFIG_FRONTEND_AUTH_TOKEN: "t0k3n-secret", ZIGBEE2MQTT_CONFIG_FRONTEND_DISABLE_UI_SERVING: "false",
     });
     expect(engineEnv(settings({ adapterType: "auto" })).ZIGBEE2MQTT_CONFIG_SERIAL_ADAPTER).toBeUndefined();
+    expect(engineEnv(settings({ open: true })).ZIGBEE2MQTT_CONFIG_FRONTEND_HOST).toBe("0.0.0.0");
   });
   it("reads a line of its log", () => {
     expect(logLine("[2026-12-27 10:00:00] error: \tz2m: Error while starting zigbee-herdsman")).toEqual({ level: "error", text: "z2m: Error while starting zigbee-herdsman" });

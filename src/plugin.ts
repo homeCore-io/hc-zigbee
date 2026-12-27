@@ -17,6 +17,7 @@ import { optionsFor, settingsOf } from "./z2msettings.js";
 import { groupAsDevice, groupKey, groupable } from "./groups.js";
 import { BINDABLE, bindableOf, bindingsOf, endpointsOf, optionsOf, reportingOf, type Group } from "./detail.js";
 import { CONFIG_DESCRIPTOR, CONFIG_SCHEMA } from "./settings.js";
+import { networkInterfaces } from "node:os";
 import { ENGINE_ENV, Engine, linkSecrets } from "./engine.js";
 
 /** State that follows a command within this long is reported as its result. */
@@ -150,6 +151,10 @@ export const ACTIONS = [
     id: "backup", requiresRole: RequiresRole.ADMIN, label: "Back up Zigbee2MQTT", timeoutMs: 125_000,
     description: "Have Zigbee2MQTT pack its data (settings, the network's key, every paired device) and keep the file on the homeCore machine. The last five are kept.",
   }),
+  new Action({
+    id: "page_token", requiresRole: RequiresRole.ADMIN, label: "Token for Zigbee2MQTT's own page",
+    description: "The token Zigbee2MQTT's own page asks for, when homeCore runs Zigbee2MQTT and its page is opened to the network in Settings. Anyone holding it can change the Zigbee network.",
+  }),
   new Action({ id: "z2m_settings", requiresRole: RequiresRole.READ_ONLY, label: "Zigbee2MQTT's settings", description: "Zigbee2MQTT's own settings in groups, each with what it is set to and whether a change needs a restart. Passwords and keys are never given." }),
   new Action({
     id: "set_z2m_settings", requiresRole: RequiresRole.ADMIN, label: "Change Zigbee2MQTT's settings",
@@ -160,6 +165,14 @@ export const ACTIONS = [
 ];
 
 interface Waiting { done(ok: boolean, message?: string): void }
+
+/** This machine's address on the network, for a link to a page it serves; null when it has none. */
+function lanAddress(): string | null {
+  for (const list of Object.values(networkInterfaces())) {
+    for (const a of list ?? []) if (a.family === "IPv4" && !a.internal) return a.address;
+  }
+  return null;
+}
 
 export class ZigbeePlugin extends PluginBase {
   /** What Zigbee2MQTT has, by Zigbee address, and each friendly name's address. */
@@ -184,6 +197,7 @@ export class ZigbeePlugin extends PluginBase {
   private downWhy = "";
   private engine: Engine | null = null;
   private builtinUrl = "";
+  private builtinToken = "";
   /** Built in: why Zigbee2MQTT was not started at all. */
   private builtinProblem: "" | "no_engine" | "no_adapter" | "start_failed" = "";
   private downTimer: NodeJS.Timeout | null = null;
@@ -234,12 +248,17 @@ export class ZigbeePlugin extends PluginBase {
       this.log("warn", "No Zigbee adapter address is set, so Zigbee2MQTT is not started; set it in the plugin's Settings");
       return;
     }
-    const { port, token } = await linkSecrets(z.dataDir);
+    const secrets = await linkSecrets(z.dataDir);
+    const token = secrets.token;
+    // Opened to the network, the page is on the port the person chose; kept to
+    // this machine, on one nobody needs to know.
+    const port = z.page ? z.pagePort : secrets.port;
+    this.builtinToken = token;
     this.engine = new Engine(
       {
         engineDir, dataDir: join(z.dataDir, "zigbee2mqtt"),
         broker: { host: this.config.homecore.brokerHost, port: this.config.homecore.brokerPort, user: this.config.homecore.pluginId, password: this.config.homecore.password },
-        adapter: z.adapter, adapterType: z.adapterType, port, token,
+        adapter: z.adapter, adapterType: z.adapterType, port, token, open: z.page,
       },
       (level, message) => this.log(level, message),
       () => this.refreshNotices(),
@@ -696,6 +715,14 @@ export class ZigbeePlugin extends PluginBase {
     if (action === "network") return this.network();
     if (action === "device") return this.detail(params);
     if (action === "groups") return this.listGroups();
+    if (action === "page_token") {
+      const z = this.config.zigbee;
+      if (z.mode !== "builtin") throw new Error("homeCore does not run Zigbee2MQTT here; its page and token are your own Zigbee2MQTT's.");
+      if (!z.page) throw new Error("Zigbee2MQTT's own page is not open to the network; turn it on in Settings first.");
+      if (!this.builtinToken) throw new Error("Zigbee2MQTT has not been started yet, so there is no token; set the adapter in Settings first.");
+      this.log("info", "The token for Zigbee2MQTT's own page was read by an administrator");
+      return { token: this.builtinToken, port: z.pagePort, host: lanAddress() };
+    }
     if (action === "backups") return { folder: this.backupDir, backups: this.listBackups() };
     if (action === "z2m_settings") return { connected: this.link?.connected ?? false, version: this.info?.version ?? null, restart_required: this.info?.restart_required === true, ...settingsOf(this.info?.config_schema, this.info?.config, this.config.zigbee.mode === "builtin") };
     const link = this.link;
@@ -992,7 +1019,7 @@ export class ZigbeePlugin extends PluginBase {
       mode: this.config.zigbee.mode,
       address: this.config.zigbee.mode === "builtin" ? (this.config.zigbee.adapter || null) : (this.config.zigbee.url || null),
       engine: this.config.zigbee.mode === "builtin"
-        ? { delivered: Boolean(process.env[ENGINE_ENV]), state: this.engine?.state ?? "stopped", version: this.engine?.version ?? null, problem: this.engine?.why || null, adapter: this.config.zigbee.adapter || null, adapter_type: this.config.zigbee.adapterType }
+        ? { delivered: Boolean(process.env[ENGINE_ENV]), state: this.engine?.state ?? "stopped", version: this.engine?.version ?? null, problem: this.engine?.why || null, adapter: this.config.zigbee.adapter || null, adapter_type: this.config.zigbee.adapterType, page: this.config.zigbee.page ? { port: this.config.zigbee.pagePort, host: lanAddress() } : null }
         : null,
       connected: this.link?.connected ?? false,
       problem: this.link?.connected ? null : (this.downWhy || null),

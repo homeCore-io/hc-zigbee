@@ -5,6 +5,8 @@
 //   address = "192.168.1.20:8080"    # where you open Zigbee2MQTT's page; ws:// or wss:// may be given
 //   token   = ""                     # only if frontend.auth_token is set in Zigbee2MQTT
 //   adapter      = "192.168.1.50:6638"   # built in: where the Zigbee adapter is (network adapters)
+//   page         = false                 # built in: open Zigbee2MQTT's own page to the network
+//   page_port    = 8485                  # built in: the port that page is on
 //   adapter_type = "auto"                # built in: ember, zstack, deconz, zigate or zboss if it is not found by itself
 
 import { readFileSync } from "node:fs";
@@ -29,6 +31,9 @@ export interface ZigbeeSettings {
   /** Built in: the adapter as Zigbee2MQTT wants it (tcp://host:port); empty until set. */
   adapter: string;
   adapterType: AdapterType;
+  /** Built in: whether Zigbee2MQTT's own page is open to the network, and its port. */
+  page: boolean;
+  pagePort: number;
   dataDir: string;
 }
 
@@ -76,6 +81,9 @@ function adapterTypeOf(v: unknown): AdapterType {
   return v as AdapterType;
 }
 
+/** Where Zigbee2MQTT's own page is served when it is opened to the network. */
+export const DEFAULT_PAGE_PORT = 8485;
+
 export function parseConfig(text: string, path: string): Config {
   const doc = parse(text) as Record<string, unknown>;
   const hc = (doc.homecore ?? {}) as Record<string, unknown>;
@@ -84,6 +92,9 @@ export function parseConfig(text: string, path: string): Config {
   const mode = z.mode === undefined ? "own" : z.mode;
   if (mode !== "own" && mode !== "builtin") throw new Error('[zigbee] mode must be "own" or "builtin"');
   for (const k of ["address", "token", "adapter", "adapter_type"]) if (z[k] !== undefined && typeof z[k] !== "string") throw new Error(`[zigbee] ${k} must be a string`);
+  if (z.page !== undefined && typeof z.page !== "boolean") throw new Error("[zigbee] page must be true or false");
+  const pagePort = z.page_port === undefined ? DEFAULT_PAGE_PORT : z.page_port;
+  if (typeof pagePort !== "number" || !Number.isInteger(pagePort) || pagePort < 1024 || pagePort > 65535) throw new Error("[zigbee] page_port must be a port from 1024 to 65535");
   return {
     path,
     homecore: {
@@ -98,6 +109,8 @@ export function parseConfig(text: string, path: string): Config {
       token: (z.token as string | undefined) ?? "",
       adapter: adapterPort((z.adapter as string | undefined) ?? ""),
       adapterType: adapterTypeOf(z.adapter_type),
+      page: z.page === true,
+      pagePort,
       dataDir: dataDirFor(path, pluginId),
     },
   };

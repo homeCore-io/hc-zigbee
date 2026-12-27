@@ -40,6 +40,12 @@
 	let savedAdapter = $state('');
 	let adapterType = $state('auto');
 	let savedAdapterType = $state('auto');
+	// Zigbee2MQTT's own page, opened to the network or kept to the plugin.
+	let page = $state(false);
+	let savedPage = $state(false);
+	let pagePort = $state(8485);
+	let savedPagePort = $state(8485);
+	let pageToken = $state('');
 	let configError = $state('');
 	const ADAPTERS = [
 		['auto', 'Find it'],
@@ -72,6 +78,8 @@
 		savedMode = mode = c.data?.zigbee?.mode === 'builtin' ? 'builtin' : 'own';
 		savedAdapter = adapter = String(c.data?.zigbee?.adapter ?? '');
 		savedAdapterType = adapterType = String(c.data?.zigbee?.adapter_type ?? 'auto');
+		savedPage = page = c.data?.zigbee?.page === true;
+		savedPagePort = pagePort = Number(c.data?.zigbee?.page_port ?? 8485);
 	}
 	$effect(() => {
 		if (hc && admin) void readConfig();
@@ -122,7 +130,7 @@
 	const count = (s) =>
 		s.id !== 'connection'
 			? pending(s).length
-			: Number(mode !== savedMode || (mode === 'own' ? address.trim() !== savedAddress || token !== '' : adapter.trim() !== savedAdapter || adapterType !== savedAdapterType));
+			: Number(mode !== savedMode || (mode === 'own' ? address.trim() !== savedAddress || token !== '' : adapter.trim() !== savedAdapter || adapterType !== savedAdapterType || page !== savedPage || (page && Number(pagePort) !== savedPagePort)));
 	const words = (v) => (v === null || v === undefined || v === '' ? 'not set' : Array.isArray(v) ? v.join(', ') || 'none' : typeof v === 'boolean' ? (v ? 'on' : 'off') : String(v));
 
 	let busy = $state('');
@@ -174,6 +182,8 @@
 		const builtin = mode === 'builtin';
 		if (!builtin && !a) return void (error = 'Give the address you open Zigbee2MQTT’s page at.');
 		if (builtin && !adapter.trim()) return void (error = 'Give the address of the Zigbee adapter, such as 192.168.1.50:6638.');
+		const port = Number(pagePort);
+		if (builtin && page && !(Number.isInteger(port) && port >= 1024 && port <= 65535)) return void (error = 'Give the page a port from 1024 to 65535.');
 		if (builtin && savedMode !== 'builtin') {
 			const ok = await hc.ui.confirm({
 				title: 'Run Zigbee2MQTT in homeCore?',
@@ -185,7 +195,7 @@
 		busy = 'save';
 		said = '';
 		error = '';
-		const w = await hc.config.patch('zigbee', builtin ? { mode, adapter: adapter.trim(), adapter_type: adapterType } : { mode, address: a, ...(token ? { token } : {}) });
+		const w = await hc.config.patch('zigbee', builtin ? { mode, adapter: adapter.trim(), adapter_type: adapterType, page, page_port: page ? port : savedPagePort } : { mode, address: a, ...(token ? { token } : {}) });
 		if (!w.ok) {
 			busy = '';
 			return void (error = `The address was not saved: ${w.error}`);
@@ -209,6 +219,22 @@
 	$effect(() => {
 		if (hc && picked === 'backup') void readBackups();
 	});
+	async function showToken() {
+		busy = 'token';
+		error = '';
+		const r = await hc.action('page_token');
+		busy = '';
+		error = failed(r) && `The token could not be read: ${failed(r)}`;
+		if (!error) pageToken = r.data.token;
+	}
+	async function copyToken() {
+		try {
+			await navigator.clipboard.writeText(pageToken);
+			said = 'Token copied.';
+		} catch {
+			error = 'The browser did not allow copying; select the token and copy it by hand.';
+		}
+	}
 	async function backup() {
 		busy = 'backup';
 		said = '';
@@ -344,6 +370,34 @@
 										></span
 									>
 								</li>
+								<li class="hc-item set">
+									<span class="hc-item-body">Zigbee2MQTT’s own page<span class="hc-small">Everything is here in homeCore, but its own page can be opened to your network too. It asks for a token, shown below once this is saved.</span></span>
+									<span class="ctl"><input type="checkbox" class="hc-switch" aria-label="Open Zigbee2MQTT’s own page" disabled={!admin} bind:checked={page} /></span>
+								</li>
+								{#if page}
+									<li class="hc-item set">
+										<span class="hc-item-body">Page port<span class="hc-small">The port its page is on. If the plugin runs in a container, that port must be published too.</span></span>
+										<span class="ctl"><input class="hc-input" type="number" min="1024" max="65535" aria-label="Page port" disabled={!admin} bind:value={pagePort} /></span>
+									</li>
+								{/if}
+								{#if savedPage && page && engine?.page}
+									<li class="hc-item set">
+										<span class="hc-item-body"
+											>Open it<span class="hc-small"
+												>{#if engine.page.host}<a href={`http://${engine.page.host}:${engine.page.port}/`} target="_blank" rel="noopener noreferrer">http://{engine.page.host}:{engine.page.port}</a>{:else}On port {engine.page.port} of the machine the plugin runs on.{/if}
+												Paste the token when it asks. Anyone holding the token can change the Zigbee network.</span
+											></span
+										>
+										<span class="ctl tok">
+											{#if pageToken}
+												<input class="hc-input" readonly aria-label="Token for Zigbee2MQTT’s page" value={pageToken} onfocus={(e) => e.currentTarget.select()} />
+												<button type="button" class="hc-btn small" onclick={copyToken}>Copy</button>
+											{:else if admin}
+												<button type="button" class="hc-btn small" disabled={busy !== ''} onclick={showToken}>{busy === 'token' ? 'Reading' : 'Show token'}</button>
+											{/if}
+										</span>
+									</li>
+								{/if}
 							</ul>
 						{:else}
 						<ul class="hc-list">
@@ -435,6 +489,11 @@
 </div>
 
 <style>
+	.tok {
+		display: flex;
+		gap: 8px;
+		align-items: center;
+	}
 	.page {
 		display: flex;
 		flex-direction: column;
