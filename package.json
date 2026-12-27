@@ -20,7 +20,7 @@
     "topics": ["zigbee2mqtt"]
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && npm --prefix ui ci --ignore-scripts --no-audit --no-fund && npm --prefix ui run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "standin": "node standin/standin.mjs"
