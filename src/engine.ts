@@ -18,11 +18,11 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AdapterType } from "./adapters.js";
 import type { Log, LogLevel } from "./link.js";
 
 export const ENGINE_ENV = "HC_ENGINE_ZIGBEE2MQTT";
-export const ADAPTER_TYPES = ["auto", "ember", "zstack", "deconz", "zigate", "zboss"] as const;
-export type AdapterType = (typeof ADAPTER_TYPES)[number];
+export { ADAPTER_TYPES, type AdapterType } from "./adapters.js";
 
 export interface EngineSettings {
   /** The engine's folder, as the runtime gave it. */

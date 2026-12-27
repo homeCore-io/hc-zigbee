@@ -18,7 +18,8 @@ import { groupAsDevice, groupKey, groupable } from "./groups.js";
 import { BINDABLE, bindableOf, bindingsOf, endpointsOf, optionsOf, reportingOf, type Group } from "./detail.js";
 import { CONFIG_DESCRIPTOR, CONFIG_SCHEMA } from "./settings.js";
 import { networkInterfaces } from "node:os";
-import { ENGINE_ENV, Engine, linkSecrets } from "./engine.js";
+import { type AdapterStatus, type AdapterType, type Login, emptyStatus, findAdapters, hasPage, isSmlight, reachable, readSmlight, restartSmlight, tcpTarget } from "./adapters.js";
+import { ENGINE_ENV, Engine, adapterPort, linkSecrets } from "./engine.js";
 
 /** State that follows a command within this long is reported as its result. */
 const CAUSE_WINDOW_MS = 5_000;
@@ -151,6 +152,16 @@ export const ACTIONS = [
     id: "backup", requiresRole: RequiresRole.ADMIN, label: "Back up Zigbee2MQTT", timeoutMs: 125_000,
     description: "Have Zigbee2MQTT pack its data (settings, the network's key, every paired device) and keep the file on the homeCore machine. The last five are kept.",
   }),
+  new Action({ id: "find_adapters", requiresRole: RequiresRole.READ_ONLY, label: "Find Zigbee adapters on the network", timeoutMs: 15_000, description: "Listen for network Zigbee adapters announcing themselves (SONOFF, SMLIGHT and others): each with its name, address, chip and serial number. Takes about four seconds. Finds none from a runtime in a bridged container network." }),
+  new Action({
+    id: "check_adapter", requiresRole: RequiresRole.READ_ONLY, label: "Check an adapter's address answers", timeoutMs: 10_000,
+    description: "Whether a network Zigbee adapter takes a connection at an address, before saving it.",
+    params: { type: "object", required: ["address"], properties: { address: { type: "string", title: "host:port or tcp://host:port" } } },
+  }),
+  new Action({
+    id: "restart_adapter", requiresRole: RequiresRole.ADMIN, label: "Restart the Zigbee adapter", timeoutMs: 15_000,
+    description: "Restart the adapter itself (SMLIGHT adapters only). Zigbee stops for about a minute; devices stay paired.",
+  }),
   new Action({
     id: "page_token", requiresRole: RequiresRole.ADMIN, label: "Token for Zigbee2MQTT's own page",
     description: "The token Zigbee2MQTT's own page asks for, when homeCore runs Zigbee2MQTT and its page is opened to the network in Settings. Anyone holding it can change the Zigbee network.",
@@ -165,6 +176,15 @@ export const ACTIONS = [
 ];
 
 interface Waiting { done(ok: boolean, message?: string): void }
+
+/** The radio firmware's version as Zigbee2MQTT reports it: a revision ("7.4.5 [GA]"), or built from its numbers. */
+function coordinatorFirmware(meta: unknown): string | null {
+  if (!meta || typeof meta !== "object") return null;
+  const m = meta as Record<string, unknown>;
+  if (typeof m.revision === "string" && m.revision) return m.revision;
+  if (typeof m.revision === "number") return String(m.revision);
+  return typeof m.major === "number" && typeof m.minor === "number" ? `${m.major}.${m.minor}${typeof m.patch === "number" ? `.${m.patch}` : ""}` : null;
+}
 
 /** This machine's address on the network, for a link to a page it serves; null when it has none. */
 function lanAddress(): string | null {
@@ -198,8 +218,17 @@ export class ZigbeePlugin extends PluginBase {
   private engine: Engine | null = null;
   private builtinUrl = "";
   private builtinToken = "";
+  /** Built in: the chip family Zigbee2MQTT was started with, and where the adapter is. */
+  private adapterType: AdapterType = "auto";
+  private adapterHost = "";
+  private adapterTcpPort = 0;
+  private adapterDriver: "smlight" | "generic" | "" = "";
+  private adapterStatus: AdapterStatus | null = null;
+  private adapterTimer: ReturnType<typeof setInterval> | undefined;
+  /** What the adapter announced about itself on the network, when it was heard. */
+  private adapterAnnounced: { name: string; serial: string | null } | null = null;
   /** Built in: why Zigbee2MQTT was not started at all. */
-  private builtinProblem: "" | "no_engine" | "no_adapter" | "start_failed" = "";
+  private builtinProblem: "" | "no_engine" | "no_adapter" | "no_adapter_type" | "start_failed" = "";
   private downTimer: NodeJS.Timeout | null = null;
   /** When each Zigbee device was last heard, and how often since this started. */
   private readonly heard = new Map<string, { at: number; count: number }>();
@@ -248,6 +277,35 @@ export class ZigbeePlugin extends PluginBase {
       this.log("warn", "No Zigbee adapter address is set, so Zigbee2MQTT is not started; set it in the plugin's Settings");
       return;
     }
+    // Where the adapter is, and what chip it carries. Zigbee2MQTT cannot tell
+    // a network adapter's chip by itself, so one left "as announced" is asked
+    // of the adapter's own announcement on the network.
+    let type = z.adapterType;
+    let target = tcpTarget(z.adapter);
+    const service = /^mdns:\/\/(.+)$/i.exec(z.adapter)?.[1] ?? "";
+    if ((target && type === "auto") || service) {
+      const found = await findAdapters().catch((e: unknown) => {
+        this.log("warn", `Could not look for Zigbee adapters on the network (${e instanceof Error ? e.message : String(e)}); a runtime in a bridged container network cannot. The adapter's type must then be set in Settings`);
+        return [];
+      });
+      const match = found.find((a) => (service ? a.service === service : a.port === target?.port && (a.ip === target?.host || a.host === target?.host)));
+      if (match) {
+        this.adapterAnnounced = { name: match.name, serial: match.serial };
+        if (!target) target = tcpTarget(match.address);
+        if (type === "auto" && match.type) {
+          type = match.type;
+          this.log("info", `The adapter ${match.name} at ${match.address} announces a ${match.radio} radio, so Zigbee2MQTT is started for ${type}`);
+        }
+      }
+      if (target && type === "auto") {
+        this.builtinProblem = "no_adapter_type";
+        this.log("warn", `The adapter at ${z.adapter} does not announce what chip it carries${found.length ? "" : " (no Zigbee adapter was heard on the network)"}, and Zigbee2MQTT cannot tell for a network adapter, so it is not started; choose the adapter type in the plugin's Settings`);
+        return;
+      }
+    }
+    this.adapterType = type;
+    this.adapterHost = target?.host ?? "";
+    this.adapterTcpPort = target?.port ?? 0;
     const secrets = await linkSecrets(z.dataDir);
     // Left by a build that kept them in a file.
     rmSync(join(z.dataDir, "builtin.json"), { force: true });
@@ -260,7 +318,7 @@ export class ZigbeePlugin extends PluginBase {
       {
         engineDir, dataDir: join(z.dataDir, "zigbee2mqtt"),
         broker: { host: this.config.homecore.brokerHost, port: this.config.homecore.brokerPort, user: this.config.homecore.pluginId, password: this.config.homecore.password },
-        adapter: z.adapter, adapterType: z.adapterType, port, token, open: z.page,
+        adapter: z.adapter, adapterType: type, port, token, open: z.page,
       },
       (level, message) => this.log(level, message),
       () => this.refreshNotices(),
@@ -269,6 +327,47 @@ export class ZigbeePlugin extends PluginBase {
     this.builtinUrl = `ws://127.0.0.1:${port}/api`;
     this.link = this.linkTo(this.builtinUrl, token);
     this.link.connect();
+    if (this.adapterHost) void this.watchAdapter();
+  }
+
+  // ── The adapter's own status ───────────────────────────────────────────────
+
+  private get adapterLogin(): Login | null {
+    const z = this.config.zigbee;
+    return z.adapterUser || z.adapterPassword ? { user: z.adapterUser || "admin", password: z.adapterPassword } : null;
+  }
+
+  /** Find out what kind of adapter it is, then read its status now and every 30 s. */
+  private async watchAdapter(): Promise<void> {
+    const host = this.config.zigbee.adapterPage || this.adapterHost;
+    this.adapterDriver = (await isSmlight(host)) ? "smlight" : "generic";
+    if (this.adapterDriver === "generic") {
+      // No documented way to ask it anything: a link to its own page is what there is.
+      this.adapterStatus = { ...emptyStatus("generic", (await hasPage(host)) ? `http://${host}/` : null), name: this.adapterAnnounced?.name ?? null, serial: this.adapterAnnounced?.serial ?? null };
+      this.log("info", `The adapter at ${host} has no status interface the plugin knows; Zigbee2MQTT's own report of it is shown`);
+      return;
+    }
+    this.log("info", `The adapter at ${host} is an SMLIGHT one; reading its status every 30 s`);
+    const read = async (): Promise<void> => {
+      const before = this.adapterStatus?.problem ?? null;
+      const now = { ...(await readSmlight(host, this.adapterLogin)), serial: this.adapterAnnounced?.serial ?? null };
+      // Keep the last good reading on screen beside the reason it went stale.
+      this.adapterStatus = now.problem && this.adapterStatus && this.adapterStatus.model ? { ...this.adapterStatus, problem: now.problem, needs_login: now.needs_login } : now;
+      if (now.problem !== before) {
+        if (now.problem) this.log("warn", `Could not read the adapter's status at ${host}: ${now.problem}. Zigbee itself is not affected; trying again every 30 s`);
+        else this.log("info", `Reading the adapter's status at ${host} again`);
+      }
+      this.refreshNotices();
+    };
+    await read();
+    this.adapterTimer = setInterval(() => void read(), 30_000);
+    this.adapterTimer.unref();
+  }
+
+  /** The radio Zigbee2MQTT is connected to, on an adapter that lists its radios with their ports. */
+  private get adapterRadio(): AdapterStatus["radios"][number] | null {
+    const radios = this.adapterStatus?.radios ?? [];
+    return radios.find((r) => r.port === this.adapterTcpPort) ?? (radios.length === 1 ? radios[0] : null);
   }
 
   log(level: LogLevel, message: string): void {
@@ -319,6 +418,7 @@ export class ZigbeePlugin extends PluginBase {
 
   async onStop(): Promise<void> {
     if (this.downTimer) clearTimeout(this.downTimer);
+    if (this.adapterTimer) clearInterval(this.adapterTimer);
     this.link?.close();
     // Zigbee2MQTT saves its network's state as it stops: wait for it.
     await this.engine?.stop();
@@ -592,6 +692,10 @@ export class ZigbeePlugin extends PluginBase {
       notices.push(PluginNotice.info("no_adapter", "The Zigbee adapter's address is not set yet.", {
         remedy: "In Settings, enter the address of your network Zigbee adapter, such as 192.168.1.50:6638.",
       }));
+    } else if (z.mode === "builtin" && this.builtinProblem === "no_adapter_type") {
+      notices.push(PluginNotice.error("no_adapter_type", "The Zigbee adapter does not say what chip it carries, so Zigbee2MQTT is not started.", {
+        remedy: "In Settings, choose the adapter type. SONOFF Dongle Max and SMLIGHT M models are Silicon Labs (ember); most other SMLIGHT models are Texas Instruments (zstack).",
+      }));
     } else if (z.mode === "builtin" && this.builtinProblem) {
       notices.push(PluginNotice.error("builtin_failed", "Zigbee2MQTT could not be set up in homeCore.", { remedy: "The plugin's Log says why. Fix that, then restart the plugin." }));
     } else if (z.mode === "builtin" && this.engine?.state === "failing") {
@@ -612,6 +716,19 @@ export class ZigbeePlugin extends PluginBase {
       notices.push(PluginNotice.error("adapter_down", "Zigbee2MQTT is running, but its Zigbee adapter is not working, so no device can be reached.", {
         remedy: "Check the adapter's power and cable or network, then Zigbee2MQTT's own log.",
       }));
+    }
+    if (z.mode === "builtin" && this.adapterStatus?.driver === "smlight") {
+      const a = this.adapterStatus;
+      const radio = this.adapterRadio;
+      if (a.needs_login) {
+        notices.push(PluginNotice.info("adapter_login", `The adapter's own status cannot be shown: ${a.problem}. Zigbee itself is not affected.`, {
+          remedy: "In Settings, under Connection, enter the login of the adapter's own page.",
+        }));
+      } else if (radio && radio.port !== null && radio.mode && radio.mode !== "coordinator") {
+        notices.push(PluginNotice.error("adapter_mode", `The adapter's radio ${radio.n} is in ${radio.mode.replace(/_/g, " ")} mode, not coordinator, so Zigbee2MQTT cannot run a network on it.`, {
+          remedy: "On the adapter's own page, set that radio to Zigbee coordinator, then restart Zigbee2MQTT from the plugin's Settings.",
+        }));
+      }
     }
     if (this.link?.connected && this.synced) {
       if (this.info?.restart_required) {
@@ -717,6 +834,23 @@ export class ZigbeePlugin extends PluginBase {
     if (action === "network") return this.network();
     if (action === "device") return this.detail(params);
     if (action === "groups") return this.listGroups();
+    if (action === "find_adapters") {
+      const adapters = await findAdapters();
+      return { adapters, in_use: this.adapterHost ? `tcp://${this.adapterHost}:${this.adapterTcpPort}` : null };
+    }
+    if (action === "check_adapter") {
+      const target = tcpTarget(adapterPort(String(params.address ?? "")));
+      if (!target) throw new Error("Give a network adapter's address, such as 192.168.1.50:6638.");
+      // The one Zigbee2MQTT holds may refuse anyone else: it serves one program at a time.
+      if (target.host === this.adapterHost && target.port === this.adapterTcpPort && this.engine?.state === "running") return { ok: true, in_use: true };
+      return { ...(await reachable(target.host, target.port)), in_use: false };
+    }
+    if (action === "restart_adapter") {
+      if (this.adapterDriver !== "smlight") throw new Error("This adapter has no way to be restarted from here; use its own page or its power.");
+      await restartSmlight(this.config.zigbee.adapterPage || this.adapterHost, this.adapterLogin);
+      this.log("info", `An administrator restarted the adapter at ${this.adapterHost}; Zigbee2MQTT loses it and is started again when it is back`);
+      return { restarting: true };
+    }
     if (action === "page_token") {
       const z = this.config.zigbee;
       if (z.mode !== "builtin") throw new Error("homeCore does not run Zigbee2MQTT here; its page and token are your own Zigbee2MQTT's.");
@@ -1021,13 +1155,14 @@ export class ZigbeePlugin extends PluginBase {
       mode: this.config.zigbee.mode,
       address: this.config.zigbee.mode === "builtin" ? (this.config.zigbee.adapter || null) : (this.config.zigbee.url || null),
       engine: this.config.zigbee.mode === "builtin"
-        ? { delivered: Boolean(process.env[ENGINE_ENV]), state: this.engine?.state ?? "stopped", version: this.engine?.version ?? null, problem: this.engine?.why || null, adapter: this.config.zigbee.adapter || null, adapter_type: this.config.zigbee.adapterType, page: this.config.zigbee.page ? { port: this.config.zigbee.pagePort, host: lanAddress() } : null }
+        ? { delivered: Boolean(process.env[ENGINE_ENV]), state: this.engine?.state ?? "stopped", version: this.engine?.version ?? null, problem: this.engine?.why || null, adapter: this.config.zigbee.adapter || null, adapter_type: this.adapterType === "auto" ? this.config.zigbee.adapterType : this.adapterType, host: this.adapterHost || null, port: this.adapterTcpPort || null, own: this.adapterStatus ? { ...this.adapterStatus, radio: this.adapterRadio?.n ?? null } : null, page: this.config.zigbee.page ? { port: this.config.zigbee.pagePort, host: lanAddress() } : null }
         : null,
       connected: this.link?.connected ?? false,
       problem: this.link?.connected ? null : (this.downWhy || null),
       adapter_online: this.bridgeOnline,
       version: i?.version ?? null,
       coordinator: i?.coordinator?.type ?? null,
+      coordinator_firmware: coordinatorFirmware(i?.coordinator?.meta),
       channel: i?.network?.channel ?? null,
       pairing_open: i?.permit_join === true,
       pairing_ends: i?.permit_join_end ?? null,
