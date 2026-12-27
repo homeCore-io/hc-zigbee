@@ -164,6 +164,22 @@ export async function startStandin({ port = 0, token = "", availability = false,
       all("bridge/devices", devices);
       return reply({ id: p.id, block: false, force: !!p.force });
     }
+    if (what === "networkmap") {
+      // As a raw map: every router reports who it hears. The plug and the
+      // strip are routers; the battery devices hang off one of them.
+      const coord = devices.find((d) => d.type === "Coordinator");
+      const at = (name) => devices.find((d) => d.friendly_name === name);
+      const node = (d) => ({ ieeeAddr: d.ieee_address, friendlyName: d.friendly_name, type: d.type, networkAddress: d.network_address ?? 0, failed: online.get(d.ieee_address) === false ? ["lqi"] : [] });
+      const link = (from, to, lqi, relationship) => from && to ? [{ source: { ieeeAddr: from.ieee_address, networkAddress: 0 }, target: { ieeeAddr: to.ieee_address, networkAddress: 0 }, sourceIeeeAddr: from.ieee_address, targetIeeeAddr: to.ieee_address, lqi, linkquality: lqi, relationship, depth: 1, routes: [] }] : [];
+      const [strip, plug, gang, door, remote] = ["Kitchen strip", "Hall plug", "Garage switch", "Front door", "Desk remote"].map(at);
+      const links = [
+        ...link(strip, coord, 221, 0), ...link(coord, strip, 214, 1),
+        ...link(plug, coord, 168, 0), ...link(gang, plug, 140, 0),
+        ...link(door, plug, 118, 0), ...link(remote, strip, 131, 0),
+        ...link(sensor, coord, 66, 0), ...link(strip, plug, 96, 2),
+      ];
+      return setTimeout(() => reply({ type: "raw", routes: false, value: { nodes: devices.map(node), links } }), p.type === "raw" ? 150 : 0);
+    }
     reply({}, `the stand-in does not answer ${what}`);
   }
 

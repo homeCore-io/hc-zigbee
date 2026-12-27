@@ -7,13 +7,15 @@
   "main": "out/main.js",
   "files": [
     "out/**/*.js",
-    "out/**/*.js.map"
+    "out/**/*.js.map",
+    "ui/dist/**"
   ],
   "homecore": {
     "id": "plugin.zigbee",
     "name": "Zigbee",
     "category": "Devices",
-    "min_core": "0.3.18"
+    "min_core": "0.3.18",
+    "ui": "ui/dist"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

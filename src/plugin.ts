@@ -6,11 +6,13 @@
 // (expose.ts), and sends homeCore's commands back.
 
 import { Action, Capabilities, PluginBase, PluginNotice, RequiresRole, type Caller, type StreamContext } from "homecore-plugin-sdk";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Config } from "./config.js";
 import { commandFor, devicesOf, stateOf, type Device, type Z2mDevice, type Z2mState } from "./expose.js";
 import { Z2mLink, type LogLevel } from "./link.js";
+import { parentsOf, scanFrom, scanFromFile, type Scan } from "./network.js";
 import { CONFIG_DESCRIPTOR, CONFIG_SCHEMA } from "./settings.js";
 
 /** State that follows a command within this long is reported as its result. */
@@ -19,6 +21,10 @@ const CAUSE_WINDOW_MS = 5_000;
 const CONFIRM_MS = 5_000;
 /** The link down this long before it is a notice and devices show as unavailable. */
 const DOWN_NOTICE_AFTER_MS = 20_000;
+/** A scan asks every router in turn; a large network takes minutes. */
+const SCAN_TIMEOUT_MS = 5 * 60_000;
+/** What Zigbee2MQTT sends on connect is what it remembers, not what was just heard. */
+const REPLAY_MS = 3_000;
 const LEVEL_RANK: Record<string, number> = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
 
 export const ACTIONS = [
@@ -38,6 +44,11 @@ export const ACTIONS = [
     id: "remove_device", requiresRole: RequiresRole.ADMIN, label: "Remove a device",
     description: "Tell a device to leave the Zigbee network. With force, it is removed even if it does not answer.",
     params: { type: "object", required: ["address"], properties: { address: { type: "string", title: "Zigbee address" }, force: { type: "boolean", title: "Even if it does not answer", default: false } } },
+  }),
+  new Action({ id: "network", requiresRole: RequiresRole.READ_ONLY, label: "The Zigbee network", description: "Every device on the network with its role, signal and when it was last heard, and the links between them from the last scan." }),
+  new Action({
+    id: "scan_network", requiresRole: RequiresRole.ADMIN, label: "Scan the network's links", timeoutMs: SCAN_TIMEOUT_MS + 5_000,
+    description: "Ask every router which devices it hears. Takes up to a few minutes on a large network and slows it while it runs.",
   }),
   new Action({ id: "restart", requiresRole: RequiresRole.ADMIN, label: "Restart Zigbee2MQTT", description: "Devices stay paired. Control pauses for about 20 seconds." }),
 ];
@@ -66,6 +77,12 @@ export class ZigbeePlugin extends PluginBase {
   private downSince: number | null = null;
   private downWhy = "";
   private downTimer: NodeJS.Timeout | null = null;
+  /** When each Zigbee device was last heard, and how often since this started. */
+  private readonly heard = new Map<string, { at: number; count: number }>();
+  private linkUpAt = 0;
+  private readonly startedAt = Date.now();
+  private scan: Scan | null = null;
+  private scanning: Promise<Scan> | null = null;
 
   constructor(private readonly config: Config, private readonly version: string) {
     super({
@@ -97,6 +114,12 @@ export class ZigbeePlugin extends PluginBase {
   start(): void {
     this.enableLogForwarding("info");
     mkdirSync(this.config.zigbee.dataDir, { recursive: true });
+    this.scan = this.readScan();
+    // Its screens (ui/): where a runtime unpacked them, else the built folder
+    // beside the source.
+    const ui = process.env.HC_PLUGIN_UI_DIR ?? join(dirname(fileURLToPath(import.meta.url)), "..", "ui", "dist");
+    if (existsSync(join(ui, "manifest.json"))) this.withUiDir(ui, this.version);
+    else this.log("warn", `no screens found in ${ui}, so the app shows its standard pages for Zigbee; build them with npm run build in ui/`);
     this.enableDevicePersistence(join(this.config.zigbee.dataDir, ".published-device-ids.json"));
     if (this.config.zigbee.mode === "builtin") {
       this.log("error", "mode is \"builtin\", which this version cannot do yet: homeCore cannot run Zigbee2MQTT itself. No Zigbee device will appear until mode is \"own\" with the address of a Zigbee2MQTT you run");
@@ -128,6 +151,7 @@ export class ZigbeePlugin extends PluginBase {
   // ── The link ───────────────────────────────────────────────────────────────
 
   private onLinkUp(): void {
+    this.linkUpAt = Date.now();
     this.downSince = null;
     this.downWhy = "";
     if (this.downTimer) clearTimeout(this.downTimer);
@@ -273,6 +297,10 @@ export class ZigbeePlugin extends PluginBase {
   }
 
   private onState(ieee: string, patch: Z2mState): void {
+    if (Date.now() - this.linkUpAt > REPLAY_MS) {
+      const h = this.heard.get(ieee);
+      this.heard.set(ieee, { at: Date.now(), count: (h?.count ?? 0) + 1 });
+    }
     const merged = { ...(this.states.get(ieee) ?? {}), ...patch };
     // A press is a moment, not a state: it is published, then cleared, and never kept.
     const pressed = typeof patch.action === "string" && patch.action !== "";
@@ -468,6 +496,7 @@ export class ZigbeePlugin extends PluginBase {
     const who = caller?.username ?? "someone";
     if (action === "status") return this.status();
     if (action === "devices") return { devices: this.listDevices() };
+    if (action === "network") return this.network();
     const link = this.link;
     if (!link?.connected) throw new Error("Zigbee2MQTT is not connected.");
     if (action === "permit_join") {
@@ -491,6 +520,27 @@ export class ZigbeePlugin extends PluginBase {
       this.log("info", `${who} removed ${z.friendly_name} (${z.ieee_address}) from the Zigbee network${force ? ", without waiting for it to answer" : ""}`);
       await link.request("device/remove", { id: z.ieee_address, force }, 40_000);
       return { removed: z.ieee_address };
+    }
+    if (action === "scan_network") {
+      // One at a time: a second person pressing Scan waits for the first.
+      if (!this.scanning) {
+        this.log("info", `${who} started a scan of the Zigbee network's links; this can take a few minutes`);
+        this.scanning = link.request("networkmap", { type: "raw", routes: false }, SCAN_TIMEOUT_MS)
+          .then((data) => {
+            const scan = scanFrom((data as { value?: unknown } | null)?.value);
+            this.scan = scan;
+            this.writeScan(scan);
+            this.log(scan.failed.length ? "warn" : "info", `the scan found ${scan.links.length} link(s)${scan.failed.length ? `; ${scan.failed.map((a) => this.nameOf(a)).join(", ")} did not answer it, so their links are missing` : ""}`);
+            return scan;
+          })
+          .catch((e: Error) => {
+            this.log("warn", `the scan of the Zigbee network failed: ${e.message}. The last scan's links are kept; try again when the network is quiet`);
+            throw e;
+          })
+          .finally(() => { this.scanning = null; });
+      }
+      await this.scanning;
+      return this.network();
     }
     if (action === "restart") {
       this.log("info", `${who} restarted Zigbee2MQTT`);
@@ -526,6 +576,50 @@ export class ZigbeePlugin extends PluginBase {
       restart_required: i?.restart_required === true,
       availability_on: this.availabilityOn,
       devices: Math.max(0, this.z2m.size - 1),
+    };
+  }
+
+  private get scanFile(): string {
+    return join(this.config.zigbee.dataDir, "network-scan.json");
+  }
+
+  private readScan(): Scan | null {
+    if (!existsSync(this.scanFile)) return null;
+    try {
+      const scan = scanFromFile(readFileSync(this.scanFile, "utf8"));
+      if (!scan) this.log("warn", `the kept network scan in ${this.scanFile} is not readable as one, so the map has no links until the next scan`);
+      return scan;
+    } catch (e) {
+      this.log("warn", `could not read the kept network scan ${this.scanFile}: ${(e as Error).message}. The map has no links until the next scan`);
+      return null;
+    }
+  }
+
+  private writeScan(scan: Scan): void {
+    try {
+      writeFileSync(this.scanFile, JSON.stringify(scan));
+    } catch (e) {
+      this.log("warn", `could not keep the network scan in ${this.scanFile}: ${(e as Error).message}. It shows until the plugin restarts; check that the folder can be written`);
+    }
+  }
+
+  /** The network for the map: nodes always current, links from the last scan. */
+  private network(): Record<string, unknown> {
+    const coordinator = [...this.z2m.values()].find((z) => z.type === "Coordinator") ?? null;
+    const known = new Set([...this.z2m.keys()].map((a) => a.toLowerCase()));
+    const parents = parentsOf(this.scan, known, coordinator?.ieee_address.toLowerCase() ?? null);
+    return {
+      connected: this.link?.connected ?? false,
+      coordinator: coordinator ? { address: coordinator.ieee_address, adapter: this.info?.coordinator?.type ?? null, channel: this.info?.network?.channel ?? null } : null,
+      nodes: this.listDevices().map((d) => {
+        const h = this.heard.get(d.address as string);
+        return { ...d, heard_at: h ? new Date(h.at).toISOString() : null, messages: h?.count ?? 0, parent: parents[(d.address as string).toLowerCase()] ?? null };
+      }),
+      links: (this.scan?.links ?? []).filter((l) => known.has(l.from) && known.has(l.to)),
+      scanned_at: this.scan?.at ?? null,
+      scan_failed: this.scan?.failed ?? [],
+      scanning: this.scanning !== null,
+      since: new Date(this.startedAt).toISOString(),
     };
   }
 

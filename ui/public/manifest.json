@@ -1,0 +1,8 @@
+{
+	"host_api": 1,
+	"entry": "index.js",
+	"slots": [
+		{ "slot": "plugin.page", "element": "hc-zigbee-page" },
+		{ "slot": "plugin.tab", "element": "hc-zigbee-network", "id": "network", "label": "Network" }
+	]
+}

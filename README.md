@@ -3,8 +3,9 @@
 Zigbee devices in [homeCore](https://github.com/homeCore-io/homeCore), through
 [Zigbee2MQTT](https://www.zigbee2mqtt.io).
 
-Status: early. It connects to a Zigbee2MQTT you run. Running Zigbee2MQTT inside
-homeCore, and the plugin's own screens, are not built yet.
+Status: early. It connects to a Zigbee2MQTT you run, with its own Overview and
+a live map of the network. Running Zigbee2MQTT inside homeCore, and the
+Groups, Settings and device screens, are not built yet.
 
 ## How it works
 
@@ -44,6 +45,7 @@ one that is quiet.
 npm ci
 npm run typecheck && npm test
 npm run standin          # a stand-in Zigbee2MQTT on ws://127.0.0.1:8099/api
+(cd ui && npm ci && npm test && npm run build)   # its screens, into ui/dist
 ```
 
 Never test against a real Zigbee network or house. `standin/standin.mjs` is a

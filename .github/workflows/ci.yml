@@ -34,3 +34,10 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      # Its screens: their own package, built into ui/dist.
+      - run: npm ci --no-audit --no-fund
+        working-directory: ui
+      - run: npm test
+        working-directory: ui
+      - run: npm run build
+        working-directory: ui
