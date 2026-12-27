@@ -126,10 +126,11 @@ export function engineVersion(engineDir: string): string | null {
 }
 
 /**
- * The port and token for Zigbee2MQTT. The token is made once and kept in the
- * plugin's own private file, so a browser that signed in to Zigbee2MQTT's page
- * stays signed in across restarts; it is in no file of Zigbee2MQTT's and in
- * no backup. The port is any free one, new at each start.
+ * The port and token for Zigbee2MQTT. The token is made once and kept, so a
+ * browser that signed in to Zigbee2MQTT's page stays signed in across
+ * restarts. Zigbee2MQTT is given it at each start and, as it does with every
+ * setting it is given, writes it into its configuration.yaml. The port is
+ * any free one, new at each start.
  */
 export async function linkSecrets(dataDir: string): Promise<{ port: number; token: string }> {
   const file = join(dataDir, "page-token");
