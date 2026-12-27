@@ -6,7 +6,7 @@
 // (expose.ts), and sends homeCore's commands back.
 
 import { Action, Capabilities, PluginBase, PluginNotice, RequiresRole, type Caller, type StreamContext } from "homecore-plugin-sdk";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Config } from "./config.js";
@@ -31,6 +31,17 @@ const REPLAY_MS = 3_000;
 /** How long a device counts as just joined, for the Devices screen to offer naming it. */
 const JOINED_MS = 30 * 60_000;
 const joinedAt = (at: number | undefined): string | null => (at !== undefined && Date.now() - at < JOINED_MS ? new Date(at).toISOString() : null);
+/** Where a device's firmware stands, from the `update` Zigbee2MQTT keeps in its state; null when the model takes no updates. */
+function firmwareOf(z: Z2mDevice, state: Record<string, unknown>): Record<string, unknown> | null {
+  if (!z.definition?.supports_ota) return null;
+  const u = (state.update ?? {}) as { state?: unknown; progress?: unknown; remaining?: unknown; installed_version?: unknown; latest_version?: unknown };
+  return {
+    state: u.state === "available" || u.state === "updating" || u.state === "scheduled" ? u.state : "idle",
+    progress: typeof u.progress === "number" ? u.progress : null,
+    remaining_s: typeof u.remaining === "number" ? u.remaining : null,
+    installed: u.installed_version ?? null, latest: u.latest_version ?? null,
+  };
+}
 const LEVEL_RANK: Record<string, number> = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
 
 export const ACTIONS = [
@@ -118,6 +129,26 @@ export const ACTIONS = [
     id: "scan_network", requiresRole: RequiresRole.ADMIN, label: "Scan the network's links", timeoutMs: SCAN_TIMEOUT_MS + 5_000,
     description: "Ask every router which devices it hears. Takes up to a few minutes on a large network and slows it while it runs.",
   }),
+  new Action({
+    id: "check_firmware", requiresRole: RequiresRole.ADMIN, label: "Check a device for new firmware", timeoutMs: 65_000,
+    description: "Ask whether newer firmware is published for the device. A battery device must be awake.",
+    params: { type: "object", required: ["address"], properties: { address: { type: "string", title: "Zigbee address" } } },
+  }),
+  new Action({
+    id: "update_firmware", requiresRole: RequiresRole.ADMIN, label: "Update a device's firmware",
+    description: "Start sending the device its new firmware. It takes from ten minutes to over an hour, the device may not answer meanwhile, and progress shows on the device. Returns once it has started.",
+    params: { type: "object", required: ["address"], properties: { address: { type: "string", title: "Zigbee address" } } },
+  }),
+  new Action({
+    id: "add_install_code", requiresRole: RequiresRole.ADMIN, label: "Add a device by its install code",
+    description: "Some devices join only after their install code (printed on the device or its box, or in its QR code) is given. Pairing opens for four minutes after.",
+    params: { type: "object", required: ["code"], properties: { code: { type: "string", title: "Install code", minLength: 8 } } },
+  }),
+  new Action({ id: "backups", requiresRole: RequiresRole.READ_ONLY, label: "List kept backups of Zigbee2MQTT", description: "The backups of Zigbee2MQTT's data kept on the homeCore machine, newest first." }),
+  new Action({
+    id: "backup", requiresRole: RequiresRole.ADMIN, label: "Back up Zigbee2MQTT", timeoutMs: 125_000,
+    description: "Have Zigbee2MQTT pack its data (settings, the network's key, every paired device) and keep the file on the homeCore machine. The last five are kept.",
+  }),
   new Action({ id: "z2m_settings", requiresRole: RequiresRole.READ_ONLY, label: "Zigbee2MQTT's settings", description: "Zigbee2MQTT's own settings in groups, each with what it is set to and whether a change needs a restart. Passwords and keys are never given." }),
   new Action({
     id: "set_z2m_settings", requiresRole: RequiresRole.ADMIN, label: "Change Zigbee2MQTT's settings",
@@ -156,6 +187,8 @@ export class ZigbeePlugin extends PluginBase {
   /** When each device joined, since the plugin started. */
   private readonly joined = new Map<string, number>();
   private groups: Group[] = [];
+  /** Devices a firmware update was started for and has not ended. */
+  private readonly updating = new Set<string>();
   /** Each group that is a homeCore device, as Zigbee2MQTT would list a device, by its key. */
   private readonly groupDevs = new Map<string, Z2mDevice>();
   private linkUpAt = 0;
@@ -609,6 +642,7 @@ export class ZigbeePlugin extends PluginBase {
     if (action === "network") return this.network();
     if (action === "device") return this.detail(params);
     if (action === "groups") return this.listGroups();
+    if (action === "backups") return { folder: this.backupDir, backups: this.listBackups() };
     if (action === "z2m_settings") return { connected: this.link?.connected ?? false, version: this.info?.version ?? null, restart_required: this.info?.restart_required === true, ...settingsOf(this.info?.config_schema, this.info?.config) };
     const link = this.link;
     if (!link?.connected) throw new Error("Zigbee2MQTT is not connected.");
@@ -689,6 +723,45 @@ export class ZigbeePlugin extends PluginBase {
         ...(typeof params.change === "number" ? { reportable_change: params.change } : {}),
       }, 30_000);
       return { min, max };
+    }
+    if (action === "check_firmware") {
+      const z = this.known(params.address);
+      this.log("info", `${who} checked ${z.friendly_name} for new firmware`);
+      const data = (await link.request("device/ota_update/check", { id: z.ieee_address }, 60_000)) as { update_available?: unknown } | null;
+      return { update_available: data?.update_available === true };
+    }
+    if (action === "update_firmware") {
+      const z = this.known(params.address);
+      if (this.updating.has(z.ieee_address)) throw new Error(`${z.friendly_name} is already being updated.`);
+      this.log("info", `${who} started a firmware update of ${z.friendly_name}; it can take over an hour, and the device may not answer meanwhile`);
+      this.updating.add(z.ieee_address);
+      // Not waited for: it runs long past any request. How it ends is logged, and the device's own state says how far it is.
+      link.request("device/ota_update/update", { id: z.ieee_address }, 3 * 3_600_000)
+        .then(() => this.log("info", `${z.friendly_name}'s firmware is updated`))
+        .catch((e: Error) => this.log("warn", `${z.friendly_name}'s firmware update did not finish: ${e.message}. The device keeps its old firmware; wake it (a battery device) and start the update again`))
+        .finally(() => this.updating.delete(z.ieee_address));
+      return { started: true };
+    }
+    if (action === "add_install_code") {
+      const code = String(params.code ?? "").trim();
+      if (code.length < 8) throw new Error("Give the install code as printed on the device or read from its QR code.");
+      // The code is a secret of the device: it is not logged.
+      this.log("info", `${who} added a device's install code and opened pairing for 240 s`);
+      await link.request("install_code/add", { value: code });
+      await link.request("permit_join", { time: 240 });
+      return { seconds: 240 };
+    }
+    if (action === "backup") {
+      this.log("info", `${who} started a backup of Zigbee2MQTT's data`);
+      const data = (await link.request("backup", {}, 120_000)) as { zip?: unknown } | null;
+      if (typeof data?.zip !== "string" || !data.zip) throw new Error("Zigbee2MQTT answered without a backup; its adapter may not support one.");
+      mkdirSync(this.backupDir, { recursive: true });
+      const name = `zigbee2mqtt-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.zip`;
+      writeFileSync(join(this.backupDir, name), Buffer.from(data.zip, "base64"), { mode: 0o600 });
+      // The newest five: each holds the network's key, so old ones are not left lying about.
+      for (const old of this.listBackups().slice(5)) rmSync(join(this.backupDir, old.name), { force: true });
+      this.log("info", `Zigbee2MQTT's data is backed up to ${join(this.backupDir, name)}`);
+      return { name, folder: this.backupDir, backups: this.listBackups() };
     }
     if (action === "set_z2m_settings") {
       const { sections } = settingsOf(this.info?.config_schema, this.info?.config);
@@ -779,6 +852,18 @@ export class ZigbeePlugin extends PluginBase {
     const z = typeof address === "string" ? this.z2m.get(address) : undefined;
     if (!z || z.type === "Coordinator") throw new Error(`No Zigbee device has the address ${JSON.stringify(address)}.`);
     return z;
+  }
+
+  private get backupDir(): string {
+    return join(this.config.zigbee.dataDir, "backups");
+  }
+
+  private listBackups(): { name: string; at: string; bytes: number }[] {
+    if (!existsSync(this.backupDir)) return [];
+    return readdirSync(this.backupDir).filter((n) => /^zigbee2mqtt-.*\.zip$/.test(n)).map((name) => {
+      const st = statSync(join(this.backupDir, name));
+      return { name, at: st.mtime.toISOString(), bytes: st.size };
+    }).sort((a, b) => b.at.localeCompare(a.at));
   }
 
   /** Every group, with what the Groups tab draws. */
@@ -930,6 +1015,7 @@ export class ZigbeePlugin extends PluginBase {
         battery_pct: typeof s.battery === "number" ? s.battery : null,
         last_seen: s.last_seen ?? null,
         joined_at: joinedAt(this.joined.get(z.ieee_address)),
+        firmware_update: firmwareOf(z, s),
         devices: mine.map((d) => ({ id: d.id, name: d.name, kind: d.kind })),
       };
     });

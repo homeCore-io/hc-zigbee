@@ -49,10 +49,10 @@
 	const GROUPS = [
 		['Set up', ['connection', 'adapter', 'network']],
 		['Behavior', ['availability', 'devices', 'updates', 'logging']],
-		['More', ['broker', 'health', 'homeassistant', 'page', 'other']]
+		['More', ['backup', 'broker', 'health', 'homeassistant', 'page', 'other']]
 	];
-	const TINT = { connection: 'a', adapter: 'g', network: 'g', availability: 'g', devices: 'm', updates: 'm', logging: 'm', broker: 'g', health: 'g', homeassistant: 'm', page: 'a', other: 'm' };
-	const sections = $derived([{ id: 'connection', title: 'Connection', lead: 'How homeCore reaches Zigbee.', fields: [] }, ...(z?.sections ?? [])]);
+	const TINT = { connection: 'a', adapter: 'g', network: 'g', availability: 'g', devices: 'm', updates: 'm', logging: 'm', broker: 'g', health: 'g', homeassistant: 'm', page: 'a', other: 'm', backup: 'a' };
+	const sections = $derived([{ id: 'connection', title: 'Connection', lead: 'How homeCore reaches Zigbee.', fields: [] }, ...(z?.sections ?? []), { id: 'backup', title: 'Backup', lead: 'A copy of Zigbee2MQTT’s data, kept on the homeCore machine.', fields: [] }]);
 	const rail = $derived(GROUPS.map(([title, ids]) => ({ title, items: ids.map((id) => sections.find((s) => s.id === id)).filter(Boolean) })).filter((g) => g.items.length));
 	let picked = $state('connection');
 	const sel = $derived(sections.find((s) => s.id === picked) ?? sections[0]);
@@ -153,6 +153,32 @@
 		said = 'Saved. The plugin is restarting and connects to that address.';
 		await readConfig();
 	}
+
+	// ---- backups ----
+	let kept = $state(null);
+	let keptError = $state('');
+	async function readBackups() {
+		const r = await hc.query('backups');
+		keptError = failed(r);
+		if (!keptError) kept = r.data;
+	}
+	$effect(() => {
+		if (hc && picked === 'backup') void readBackups();
+	});
+	async function backup() {
+		busy = 'backup';
+		said = '';
+		error = '';
+		const r = await hc.action('backup');
+		busy = '';
+		error = failed(r) && `The backup was not made: ${failed(r)}`;
+		if (!error) {
+			kept = r.data;
+			said = `Backed up as ${r.data.name}.`;
+		}
+	}
+	const size = (bytes) => (bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
+	const when = (iso) => new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
 	// The 2.4 GHz band: Zigbee's channels beside the three Wi-Fi channels most routers use.
 	const CHANNELS = Array.from({ length: 16 }, (_, i) => 11 + i);
@@ -276,6 +302,29 @@
 							</div>
 						{/if}
 					</form>
+				{:else if sel.id === 'backup'}
+					<div class="band">
+						<p class="hc-small">
+							A backup holds Zigbee2MQTT's settings, the network's key and every paired device: with it a new Zigbee2MQTT on the same adapter picks the network up without pairing anything again. The newest
+							five are kept{kept?.folder ? ` in ${kept.folder}` : ''}. Keep that folder private: the key in it opens the network.
+						</p>
+					</div>
+					{#if keptError}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">The plugin didn’t answer about backups: {keptError}</span></div>{/if}
+					{#if kept?.backups.length}
+						<ul class="hc-list">
+							{#each kept.backups as b (b.name)}
+								<li class="hc-item"><span class="hc-item-body">{when(b.at)}<span class="hc-small">{b.name} · {size(b.bytes)}</span></span></li>
+							{/each}
+						</ul>
+					{:else if kept}
+						<div class="hc-empty"><strong>No backup yet</strong><span>Take one before changing the adapter or the channel.</span></div>
+					{/if}
+					{#if admin}
+						<div class="foot">
+							<span class="hc-small">Takes up to a minute. Devices keep working meanwhile.</span>
+							<button class="hc-btn go" disabled={busy !== '' || !z?.connected} onclick={backup}>{busy === 'backup' ? 'Backing up' : 'Back up now'}</button>
+						</div>
+					{/if}
 				{:else}
 					{#if z && !z.connected}
 						<div class="hc-notice bad"><span class="hc-notice-text">Zigbee2MQTT is not connected<span class="hc-small">These are its settings as last known. They can be changed once it is back.</span></span></div>

@@ -4,7 +4,7 @@
      radio and place on the network, the options its model offers, what it
      works with directly, how often it reports, and its upkeep. -->
 <script>
-	import { adopt, ago, band, bars, failed, pathWords, reportWords, spark } from './lib/zigbee.js';
+	import { adopt, ago, band, bars, failed, pathWords, reportWords, span, spark } from './lib/zigbee.js';
 
 	let { host: hc, deviceId } = $props();
 	const me = $host();
@@ -91,6 +91,17 @@
 		if (await run('report', 'set_reporting', { address: d.address, endpoint: r.endpoint, cluster: r.cluster, attribute: r.attribute, min: Number(form.min), max: Number(form.max), change: Number(form.change) }, `${r.label} reporting is saved.`)) editing = '';
 	}
 
+	// ---- firmware ----
+	const fw = $derived(d?.firmware_update ?? null);
+	async function update() {
+		const ok = await hc.ui.confirm({
+			title: `Update ${d.name}'s firmware?`,
+			body: 'It takes from ten minutes to over an hour. The device may not answer while it runs, and must keep its power. Progress shows here.',
+			go: 'Update'
+		});
+		if (ok) await run('update', 'update_firmware', { address: d.address }, `The update of ${d.name} has started.`);
+	}
+
 	// ---- upkeep ----
 	async function remove(force) {
 		const ok = await hc.ui.confirm({
@@ -142,6 +153,32 @@
 
 			{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 			{#if said}<p class="hc-small said" role="status">{said}</p>{/if}
+
+			{#if fw}
+				<h4 class="hc-eyebrow">Firmware</h4>
+				<ul class="hc-list">
+					<li class="hc-item">
+						<span class="hc-item-body"
+							>{fw.state === 'updating' ? 'Updating now' : fw.state === 'available' ? 'An update is ready' : 'No update known'}<span class="hc-small"
+								>{fw.state === 'updating'
+									? `${fw.progress != null ? `${Math.round(fw.progress)}% sent` : 'Starting'}${fw.remaining_s != null ? `, about ${span(fw.remaining_s)} left` : ''}. Leave it powered.`
+									: fw.state === 'available'
+										? `It runs ${d.firmware ?? 'older firmware'}; newer firmware is published for it.`
+										: `It runs ${d.firmware ?? 'firmware of an unknown version'}. Checking asks its maker's list.${asleep}`}</span
+							>
+							{#if fw.state === 'updating'}<span class="bar" role="progressbar" aria-label="Firmware sent" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(fw.progress ?? 0)}><i style:width="{fw.progress ?? 0}%"></i></span>{/if}
+						</span>
+						{#if admin && fw.state !== 'updating'}
+							<span class="acts">
+								<button class="hc-btn small" disabled={busy !== '' || !d.connected} onclick={() => run('check', 'check_firmware', { address: d.address }, (data) => (data?.update_available ? `Newer firmware is ready for ${d.name}.` : `${d.name} has the newest firmware.`))}
+									>{busy === 'check' ? 'Checking' : 'Check'}</button
+								>
+								{#if fw.state === 'available'}<button class="hc-btn small go" disabled={busy !== '' || !d.connected} onclick={update}>Update</button>{/if}
+							</span>
+						{/if}
+					</li>
+				</ul>
+			{/if}
 
 			{#if d.options.length}
 				<h4 class="hc-eyebrow">Options</h4>
@@ -355,6 +392,21 @@
 	}
 	.spark .area {
 		fill: color-mix(in srgb, var(--tint) 16%, transparent);
+	}
+	.bar {
+		display: block;
+		height: 8px;
+		margin-top: var(--space-2);
+		border-radius: var(--r-pill);
+		background: var(--track-off);
+		overflow: hidden;
+	}
+	.bar i {
+		display: block;
+		height: 100%;
+		border-radius: var(--r-pill);
+		background: var(--accent);
+		transition: width 1s linear;
 	}
 	.low {
 		color: var(--state-bad-ink);

@@ -85,6 +85,8 @@
 				now: nowOf(d, hc),
 				quiet: !d.available,
 				unread: !!node && node.read !== 'SUCCESSFUL',
+				update: node?.firmware_update?.state === 'available' ? 'ready' : node?.firmware_update?.state === 'updating' ? 'updating' : '',
+				progress: node?.firmware_update?.progress ?? null,
 				battery,
 				low: lowBattery(d, node),
 				lqi: node?.link_quality ?? null,
@@ -113,6 +115,7 @@
 		{ id: 'other', label: 'Other' },
 		{ id: 'groups', label: 'Groups' },
 		{ id: 'routers', label: 'Routers' },
+		{ id: 'update', label: 'Update ready' },
 		{ id: 'quiet', label: 'Not answering', bad: true },
 		{ id: 'low', label: 'Low battery', bad: true },
 		{ id: 'weak', label: 'Weak signal', bad: true }
@@ -149,6 +152,7 @@
 				other: family('other'),
 				groups: (r) => r.group,
 				routers: (r) => r.router,
+				update: (r) => r.update === 'ready',
 				quiet: (r) => r.quiet,
 				low: (r) => r.low,
 				weak: (r) => band(r.lqi) === 'weak'
@@ -207,6 +211,23 @@
 		void live?.read();
 	}
 
+	// A device that joins only with its install code: the code first, then pairing.
+	let coding = $state(false);
+	let code = $state('');
+	async function addCode() {
+		const value = code.trim();
+		if (value.length < 8) return void (error = 'Type the install code as printed on the device or its box.');
+		busy = 'code';
+		const r = await hc.action('add_install_code', { code: value });
+		busy = '';
+		error = failed(r) && `The install code was not taken: ${failed(r)}`;
+		if (!error) {
+			code = '';
+			coding = false;
+		}
+		void live?.read();
+	}
+
 	// ---- what just joined: give it a name and a room ----
 	let dismissed = $state([]);
 	let names = $state({});
@@ -257,7 +278,7 @@
 
 {#snippet meter(r)}
 	{#if r.group}
-		<span class="foot"><span>Zigbee group</span><span>Its members switch together</span></span>
+		<span class="foot"><span>Zigbee group</span></span>
 	{:else}
 		<span class="foot">
 			<span class="sig" title={r.lqi === null ? 'Signal not measured yet' : `Signal ${r.lqi} of 255`}>
@@ -320,12 +341,29 @@
 		</form>
 	{/each}
 
+	{#if coding && admin && !status?.pairing_open}
+		<form
+			class="code"
+			onsubmit={(e) => {
+				e.preventDefault();
+				void addCode();
+			}}
+		>
+			<span class="hc-notice-text"><strong>Add with an install code</strong><span class="hc-small">Some devices join only after their code is given. It is printed on the device or its box, often beside a QR code. Pairing opens once it is taken.</span></span>
+			<input class="hc-input" aria-label="Install code" placeholder="Install code" autocomplete="off" bind:value={code} />
+			<button class="hc-btn go" disabled={busy === 'code'}>{busy === 'code' ? 'Adding' : 'Add and open pairing'}</button>
+		</form>
+	{/if}
+
 	<hc-list-tools bind:this={tools} placeholder="Find a device" onchange={() => chose++}>
 		<span class="hc-seg" role="group" aria-label="How to show the devices">
 			<button type="button" aria-pressed={view === 'cards'} onclick={() => show('cards')}>Cards</button>
 			<button type="button" aria-pressed={view === 'table'} onclick={() => show('table')}>Table</button>
 		</span>
-		{#if admin && !status?.pairing_open}<button class="hc-btn go" disabled={busy === 'pair' || !status?.connected} onclick={() => pair(240)}>Add a device</button>{/if}
+		{#if admin && !status?.pairing_open}
+			<button class="hc-btn" aria-expanded={coding} disabled={!status?.connected} onclick={() => (coding = !coding)}>Add with an install code</button>
+			<button class="hc-btn go" disabled={busy === 'pair' || !status?.connected} onclick={() => pair(240)}>Add a device</button>
+		{/if}
 	</hc-list-tools>
 
 	{#if !all.length}
@@ -354,6 +392,7 @@
 							<span class="hc-small">{r.group ? 'Group' : r.model || kindWords(r.kind)}{r.d.room ? ` · ${r.d.room}` : ''}</span>
 						</span>
 						{#if r.unread}<span class="hc-state bad">Not read</span>{/if}
+						{#if r.update === 'ready'}<span class="tag">Update ready</span>{:else if r.update === 'updating'}<span class="tag">Updating{r.progress != null ? ` ${Math.round(r.progress)}%` : ''}</span>{/if}
 					</div>
 
 					<div class="now">
@@ -567,11 +606,12 @@
 	.head {
 		display: flex;
 		align-items: center;
-		gap: var(--space-3);
+		flex-wrap: wrap;
+		gap: var(--space-2) var(--space-3);
 		min-width: 0;
 	}
 	.who {
-		flex: 1;
+		flex: 1 1 130px;
 		min-width: 0;
 	}
 	.name {
@@ -607,6 +647,31 @@
 	}
 	.say {
 		margin: 0;
+	}
+	.tag {
+		flex: none;
+		padding: 1px 8px;
+		border-radius: var(--r-pill);
+		border: 1px solid var(--accent);
+		font-size: var(--text-small);
+		white-space: nowrap;
+	}
+	.code {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: var(--space-3);
+		padding: var(--space-3) var(--space-4);
+		border-radius: var(--r-l);
+		border: 1px solid var(--line);
+		background: var(--surface);
+	}
+	.code .hc-notice-text {
+		flex: 1 1 260px;
+	}
+	.code .hc-input {
+		flex: 1 1 220px;
+		min-width: 0;
 	}
 	.spark {
 		display: block;

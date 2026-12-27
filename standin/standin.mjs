@@ -230,6 +230,35 @@ export async function startStandin({ port = 0, token = "", availability = false,
         return done({ device: p.device, endpoint: p.endpoint ?? "default", group: p.group });
       }
     }
+    if (what === "install_code/add") return typeof p.value === "string" && p.value.length >= 8 ? reply({ value: p.value }) : reply({}, "Invalid install code");
+    // Not a real archive: the bytes "PK" and a note, enough to be kept as a file.
+    if (what === "backup") return setTimeout(() => reply({ zip: Buffer.from("PK stand-in backup of Zigbee2MQTT data").toString("base64") }), 400);
+    if (what === "device/ota_update/check" || what === "device/ota_update/update") {
+      const d = find(p.id);
+      if (!d) return reply({}, `Device '${p.id}' does not exist`);
+      if (!d.definition?.supports_ota) return reply({}, `Device '${d.friendly_name}' does not support OTA updates`);
+      if (online.get(d.ieee_address) === false) return reply({}, `Failed to check if update available for '${d.friendly_name}' (Device didn't respond to OTA request)`);
+      const st = states.get(d.ieee_address) ?? {};
+      const say = (update) => { st.update = { installed_version: 16777227, latest_version: 16779010, ...update }; states.set(d.ieee_address, st); publish(d); };
+      if (what.endsWith("check")) {
+        const available = d.software_build_id !== "1.122.2";
+        say({ state: available ? "available" : "idle", ...(available ? {} : { installed_version: 16779010 }) });
+        return reply({ id: p.id, update_available: available });
+      }
+      // An update in twelve seconds: progress as Zigbee2MQTT publishes it, then the new version.
+      let progress = 0;
+      const tick = setInterval(() => {
+        progress += 10;
+        if (progress < 100) return say({ state: "updating", progress, remaining: Math.round((100 - progress) * 0.12) });
+        clearInterval(tick);
+        const from = { software_build_id: d.software_build_id, date_code: d.date_code };
+        d.software_build_id = "1.122.2";
+        all("bridge/devices", devices);
+        say({ state: "idle", installed_version: 16779010 });
+        reply({ id: p.id, from, to: { software_build_id: d.software_build_id } });
+      }, 1200);
+      return say({ state: "updating", progress: 0, remaining: 12 });
+    }
     if (what === "device/options") {
       const d = find(p.id);
       if (!d) return reply({}, `Device '${p.id}' does not exist`);
