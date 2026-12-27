@@ -334,3 +334,28 @@ export function clock(ms) {
 
 /** How many of four signal bars are lit for a 0 to 255 signal. */
 export const bars = (lqi) => (n(lqi) === undefined ? 0 : lqi >= 180 ? 4 : lqi >= GOOD ? 3 : lqi >= FAIR ? 2 : 1);
+
+// ---- a device's own section ----
+
+/** Seconds as a person says them: "3 s", "5 min", "1 hour", "18 hours". */
+export function span(seconds) {
+	const s = n(seconds);
+	if (s === undefined) return '';
+	if (s < 60) return `${round(s)} s`;
+	if (s < 3600) return `${round(s / 60, s % 60 ? 1 : 0)} min`;
+	const h = round(s / 3600, s % 3600 ? 1 : 0);
+	return `${h} ${h === '1' ? 'hour' : 'hours'}`;
+}
+
+/** How a device reaches the coordinator, in words. */
+export function pathWords(detail) {
+	if (!detail.placed) return 'Not placed yet: scan the network on the Network tab';
+	return detail.path?.length ? `Through ${detail.path.join(', then ')}` : 'Straight to the coordinator';
+}
+
+/** How often a value is reported, in words. */
+export function reportWords(r) {
+	if (r.max >= 65535) return 'Not reported on its own';
+	const often = r.min > 0 ? `No more than every ${span(r.min)}, at least every ${span(r.max)}` : `At least every ${span(r.max)}`;
+	return r.change ? `${often}, when it changes by ${r.change}` : `${often}, on any change`;
+}

@@ -13,6 +13,7 @@ import type { Config } from "./config.js";
 import { commandFor, devicesOf, stateOf, type Device, type Z2mDevice, type Z2mState } from "./expose.js";
 import { Z2mLink, type LogLevel } from "./link.js";
 import { parentsOf, scanFrom, scanFromFile, type Scan } from "./network.js";
+import { BINDABLE, bindableOf, bindingsOf, endpointsOf, optionsOf, reportingOf, type Group } from "./detail.js";
 import { CONFIG_DESCRIPTOR, CONFIG_SCHEMA } from "./settings.js";
 
 /** State that follows a command within this long is reported as its result. */
@@ -47,6 +48,41 @@ export const ACTIONS = [
     id: "remove_device", requiresRole: RequiresRole.ADMIN, label: "Remove a device",
     description: "Tell a device to leave the Zigbee network. With force, it is removed even if it does not answer.",
     params: { type: "object", required: ["address"], properties: { address: { type: "string", title: "Zigbee address" }, force: { type: "boolean", title: "Even if it does not answer", default: false } } },
+  }),
+  new Action({
+    id: "device", requiresRole: RequiresRole.READ_ONLY, label: "One Zigbee device in full",
+    description: "A device's place on the network, the options its model offers, what it works with directly, how often it reports, and its endpoints. Name it by its homeCore id or its Zigbee address.",
+    params: { type: "object", properties: { id: { type: "string", title: "homeCore device id" }, address: { type: "string", title: "Zigbee address" } } },
+  }),
+  new Action({
+    id: "set_device_options", requiresRole: RequiresRole.ADMIN, label: "Change a device's options",
+    description: "Set options the device's model offers (see the device action), in Zigbee2MQTT's settings. Some take effect after Zigbee2MQTT restarts.",
+    params: { type: "object", required: ["address", "options"], properties: { address: { type: "string", title: "Zigbee address" }, options: { type: "object", title: "Options to set, by key" } } },
+  }),
+  new Action({
+    id: "read_device_again", requiresRole: RequiresRole.ADMIN, label: "Read a device again", timeoutMs: 95_000,
+    description: "Ask the device again what it is and what it can do. A battery device must be awake: press its button first.",
+    params: { type: "object", required: ["address"], properties: { address: { type: "string", title: "Zigbee address" } } },
+  }),
+  new Action({
+    id: "set_up_device", requiresRole: RequiresRole.ADMIN, label: "Set a device up again", timeoutMs: 65_000,
+    description: "Send the device its reporting setup again. A battery device must be awake.",
+    params: { type: "object", required: ["address"], properties: { address: { type: "string", title: "Zigbee address" } } },
+  }),
+  new Action({
+    id: "bind", requiresRole: RequiresRole.ADMIN, label: "Make two devices work together directly", timeoutMs: 35_000,
+    description: "Bind a remote or switch to a device or a group, so it controls it without homeCore or Zigbee2MQTT. A battery device must be awake.",
+    params: { type: "object", required: ["from", "to"], properties: { from: { type: "string", title: "From: Zigbee address" }, to: { type: "string", title: "To: a device's Zigbee address or a group's name" }, clusters: { type: "array", title: "Only these", items: { type: "string", enum: BINDABLE } }, from_endpoint: { type: "string", title: "From endpoint" } } },
+  }),
+  new Action({
+    id: "unbind", requiresRole: RequiresRole.ADMIN, label: "Stop two devices working together directly", timeoutMs: 35_000,
+    description: "Remove a binding made with bind.",
+    params: { type: "object", required: ["from", "to"], properties: { from: { type: "string", title: "From: Zigbee address" }, to: { type: "string", title: "To: a device's Zigbee address or a group's name" }, clusters: { type: "array", title: "Only these", items: { type: "string", enum: BINDABLE } }, from_endpoint: { type: "string", title: "From endpoint" } } },
+  }),
+  new Action({
+    id: "set_reporting", requiresRole: RequiresRole.ADMIN, label: "Change how often a device reports a value", timeoutMs: 35_000,
+    description: "Set the shortest and longest time between reports of one value, and how much it must change. A battery device must be awake.",
+    params: { type: "object", required: ["address", "cluster", "attribute", "min", "max"], properties: { address: { type: "string", title: "Zigbee address" }, endpoint: { type: "string", title: "Endpoint" }, cluster: { type: "string" }, attribute: { type: "string" }, min: { type: "integer", title: "Never more often than (s)", minimum: 0, maximum: 65534 }, max: { type: "integer", title: "At least every (s)", minimum: 1, maximum: 65534 }, change: { type: "number", title: "When it changes by" } } },
   }),
   new Action({ id: "network", requiresRole: RequiresRole.READ_ONLY, label: "The Zigbee network", description: "Every device on the network with its role, signal and when it was last heard, and the links between them from the last scan." }),
   new Action({
@@ -84,6 +120,7 @@ export class ZigbeePlugin extends PluginBase {
   private readonly heard = new Map<string, { at: number; count: number }>();
   /** When each device joined, since the plugin started. */
   private readonly joined = new Map<string, number>();
+  private groups: Group[] = [];
   private linkUpAt = 0;
   private readonly startedAt = Date.now();
   private scan: Scan | null = null;
@@ -220,6 +257,8 @@ export class ZigbeePlugin extends PluginBase {
       this.refreshNotices();
     } else if (what === "devices") {
       this.sync(Array.isArray(payload) ? (payload as Z2mDevice[]) : []);
+    } else if (what === "groups") {
+      this.groups = Array.isArray(payload) ? (payload as Group[]) : [];
     } else if (what === "logging") {
       const p = (payload ?? {}) as { level?: unknown; message?: unknown };
       if (p.level === "error" && typeof p.message === "string") this.onZ2mError(p.message);
@@ -510,6 +549,7 @@ export class ZigbeePlugin extends PluginBase {
     if (action === "status") return this.status();
     if (action === "devices") return { devices: this.listDevices() };
     if (action === "network") return this.network();
+    if (action === "device") return this.detail(params);
     const link = this.link;
     if (!link?.connected) throw new Error("Zigbee2MQTT is not connected.");
     if (action === "permit_join") {
@@ -533,6 +573,62 @@ export class ZigbeePlugin extends PluginBase {
       this.log("info", `${who} removed ${z.friendly_name} (${z.ieee_address}) from the Zigbee network${force ? ", without waiting for it to answer" : ""}`);
       await link.request("device/remove", { id: z.ieee_address, force }, 40_000);
       return { removed: z.ieee_address };
+    }
+    if (action === "set_device_options") {
+      const z = this.known(params.address);
+      const offered = new Set(optionsOf(z).options.map((o) => o.key));
+      const asked = params.options && typeof params.options === "object" ? (params.options as Record<string, unknown>) : {};
+      const options = Object.fromEntries(Object.entries(asked).filter(([k]) => offered.has(k)));
+      const refused = Object.keys(asked).filter((k) => !offered.has(k));
+      if (refused.length) throw new Error(`${z.friendly_name}'s model has no option called ${refused.join(", ")}.`);
+      if (!Object.keys(options).length) throw new Error("Give at least one option to set.");
+      this.log("info", `${who} set ${z.friendly_name}'s options: ${Object.entries(options).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(", ")}`);
+      const data = (await link.request("device/options", { id: z.ieee_address, options })) as { restart_required?: unknown } | null;
+      return { options, restart_required: data?.restart_required === true };
+    }
+    if (action === "read_device_again") {
+      const z = this.known(params.address);
+      this.log("info", `${who} asked Zigbee2MQTT to read ${z.friendly_name} again`);
+      await link.request("device/interview", { id: z.ieee_address }, 90_000);
+      return { read: z.ieee_address };
+    }
+    if (action === "set_up_device") {
+      const z = this.known(params.address);
+      this.log("info", `${who} asked Zigbee2MQTT to set ${z.friendly_name} up again`);
+      await link.request("device/configure", { id: z.ieee_address }, 60_000);
+      return { set_up: z.ieee_address };
+    }
+    if (action === "bind" || action === "unbind") {
+      const from = this.known(params.from);
+      const to = String(params.to ?? "");
+      const target = this.z2m.get(to);
+      const group = target ? undefined : this.groups.find((g) => g.friendly_name === to);
+      if (!target && !group) throw new Error(`Nothing to bind to is called ${JSON.stringify(to)}: give a device's Zigbee address or a group's name.`);
+      const clusters = Array.isArray(params.clusters) ? params.clusters.filter((c): c is string => typeof c === "string" && BINDABLE.includes(c)) : [];
+      const toName = target?.friendly_name ?? `the group ${group!.friendly_name}`;
+      this.log("info", action === "bind" ? `${who} bound ${from.friendly_name} to ${toName}` : `${who} removed the binding from ${from.friendly_name} to ${toName}`);
+      const data = (await link.request(`device/${action}`, {
+        from: from.ieee_address, to: target ? target.ieee_address : group!.friendly_name,
+        ...(clusters.length ? { clusters } : {}),
+        ...(typeof params.from_endpoint === "string" && params.from_endpoint ? { from_endpoint: params.from_endpoint } : {}),
+      }, 30_000)) as { clusters?: unknown; failed?: unknown } | null;
+      const failed = Array.isArray(data?.failed) ? data.failed.map(String) : [];
+      if (failed.length) this.log("warn", `${from.friendly_name} did not take ${failed.join(", ")} when ${action === "bind" ? "binding" : "unbinding"} ${toName}; the rest was done. A battery device must be awake: press its button and try again`);
+      return { done: Array.isArray(data?.clusters) ? data.clusters.map(String) : [], failed };
+    }
+    if (action === "set_reporting") {
+      const z = this.known(params.address);
+      const min = Number(params.min), max = Number(params.max);
+      if (!Number.isInteger(min) || !Number.isInteger(max) || min < 0 || max < 1 || max > 65534 || min > max) throw new Error("Give whole seconds, with the shortest time no longer than the longest.");
+      const cluster = String(params.cluster ?? ""), attribute = String(params.attribute ?? "");
+      if (!reportingOf(z).some((r) => r.cluster === cluster && r.attribute === attribute)) throw new Error(`${z.friendly_name} does not report ${attribute} of ${cluster}.`);
+      this.log("info", `${who} set ${z.friendly_name} to report ${attribute} (${cluster}) every ${min} to ${max} s`);
+      await link.request("device/reporting/configure", {
+        id: z.ieee_address, cluster, attribute, minimum_report_interval: min, maximum_report_interval: max,
+        ...(typeof params.endpoint === "string" && params.endpoint ? { endpoint: Number(params.endpoint) || params.endpoint } : {}),
+        ...(typeof params.change === "number" ? { reportable_change: params.change } : {}),
+      }, 30_000);
+      return { min, max };
     }
     if (action === "scan_network") {
       // One at a time: a second person pressing Scan waits for the first.
@@ -567,6 +663,43 @@ export class ZigbeePlugin extends PluginBase {
     const z = typeof address === "string" ? this.z2m.get(address) : undefined;
     if (!z || z.type === "Coordinator") throw new Error(`No Zigbee device has the address ${JSON.stringify(address)}.`);
     return z;
+  }
+
+  /** One device in full, named by its homeCore id or its Zigbee address. */
+  private detail(params: Record<string, unknown>): Record<string, unknown> {
+    const address = typeof params.address === "string" ? params.address : typeof params.id === "string" ? this.devices.get(params.id)?.ieee : undefined;
+    const z = this.known(address);
+    const all = this.network();
+    const node = (all.nodes as Record<string, unknown>[]).find((n) => n.address === z.ieee_address) ?? {};
+    const set = (this.info?.config?.devices?.[z.ieee_address] ?? {}) as Record<string, unknown>;
+    const { options, skipped } = optionsOf(z, set);
+    // The way to the coordinator, nearest first, from the last scan.
+    const parentOf = new Map((all.nodes as { address: string; parent: string | null }[]).map((n) => [n.address.toLowerCase(), n.parent]));
+    const path: string[] = [];
+    for (let at = parentOf.get(z.ieee_address.toLowerCase()) ?? null, n = 0; at && n < 12; at = parentOf.get(at) ?? null, n++) {
+      const hop = [...this.z2m.values()].find((d) => d.ieee_address.toLowerCase() === at);
+      if (!hop || hop.type === "Coordinator") break;
+      path.push(hop.friendly_name);
+    }
+    return {
+      ...node,
+      connected: this.link?.connected ?? false,
+      firmware: z.software_build_id ?? null,
+      firmware_date: z.date_code ?? null,
+      path,
+      placed: parentOf.get(z.ieee_address.toLowerCase()) != null,
+      options, options_skipped: skipped,
+      bindings: bindingsOf(z, this.z2m.values(), this.groups),
+      can_bind: bindableOf(z),
+      bind_to: {
+        devices: [...this.z2m.values()].filter((d) => d.type !== "Coordinator" && d.ieee_address !== z.ieee_address).map((d) => ({ address: d.ieee_address, name: d.friendly_name })),
+        groups: this.groups.map((g) => g.friendly_name),
+      },
+      reporting: reportingOf(z),
+      endpoints: endpointsOf(z),
+      raw: this.states.get(z.ieee_address) ?? {},
+      restart_required: this.info?.restart_required === true,
+    };
   }
 
   private nameOf(address: string): string {

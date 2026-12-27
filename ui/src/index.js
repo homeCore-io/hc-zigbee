@@ -3,3 +3,4 @@
 import './Page.svelte';
 import './Devices.svelte';
 import './Network.svelte';
+import './Section.svelte';

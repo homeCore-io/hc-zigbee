@@ -138,3 +138,21 @@ describe('the Devices screen', () => {
 		expect(familyOf('whatever')).toBe('other');
 	});
 });
+
+import { pathWords, reportWords, span } from './zigbee.js';
+
+describe("a device's own section", () => {
+	it('says seconds as a person does', () => {
+		expect([span(3), span(60), span(90), span(3600), span(62000), span(undefined)]).toEqual(['3 s', '1 min', '1.5 min', '1 hour', '17.2 hours', '']);
+	});
+	it('says how it reaches the coordinator', () => {
+		expect(pathWords({ placed: false, path: [] })).toMatch(/^Not placed yet/);
+		expect(pathWords({ placed: true, path: [] })).toBe('Straight to the coordinator');
+		expect(pathWords({ placed: true, path: ['Hall plug', 'Kitchen strip'] })).toBe('Through Hall plug, then Kitchen strip');
+	});
+	it('says how often a value is reported', () => {
+		expect(reportWords({ min: 3, max: 3600, change: 1 })).toBe('No more than every 3 s, at least every 1 hour, when it changes by 1');
+		expect(reportWords({ min: 0, max: 3600, change: 0 })).toBe('At least every 1 hour, on any change');
+		expect(reportWords({ min: 0, max: 65535, change: null })).toBe('Not reported on its own');
+	});
+});

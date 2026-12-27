@@ -99,6 +99,21 @@ export async function startStandin({ port = 0, token = "", availability = false,
   info.config.availability.enabled = availability;
   const captured = capture["bridge/devices"];
   const devices = [...structuredClone(captured), ...EXTRA.map(({ state: _s, ...d }) => ({ disabled: false, interview_completed: true, interview_state: "SUCCESSFUL", interviewing: false, supported: true, network_address: 1, endpoints: {}, ...structuredClone(d) }))];
+  // What the added devices' radios look like: endpoints, what they report and what they are bound to.
+  const coordinator = devices.find((d) => d.type === "Coordinator").ieee_address;
+  const toCoordinator = (cluster) => ({ cluster, target: { type: "endpoint", ieee_address: coordinator, endpoint: 1 } });
+  const report = (cluster, attribute, min, max, change) => ({ cluster, attribute, minimum_report_interval: min, maximum_report_interval: max, reportable_change: change });
+  const named = (name) => devices.find((d) => d.friendly_name === name);
+  named("Kitchen strip").endpoints = { 11: { clusters: { input: ["genBasic", "genOnOff", "genLevelCtrl", "lightingColorCtrl", "genScenes"], output: ["genOta"] }, scenes: [], bindings: ["genOnOff", "genLevelCtrl", "lightingColorCtrl"].map(toCoordinator), configured_reportings: [report("genOnOff", "onOff", 0, 3600, 0), report("genLevelCtrl", "currentLevel", 3, 3600, 1), report("lightingColorCtrl", "colorTemperature", 3, 3600, 1)] } };
+  named("Kitchen strip").definition.options = [
+    { access: 2, label: "Transition", name: "transition", property: "transition", type: "numeric", value_min: 0, value_step: 0.1, unit: "s", description: "Controls the transition time (in seconds) of on/off, brightness, color temperature (if applicable) and color (if applicable) changes. Defaults to `0` (no transition)." },
+    { access: 2, label: "Color sync", name: "color_sync", property: "color_sync", type: "binary", value_on: true, value_off: false, description: "When enabled colors will be synced, e.g. if the light supports both color x/y and color temperature a conversion from color x/y to color temperature will be done when setting the x/y color (default true)." },
+    { access: 2, label: "State action", name: "state_action", property: "state_action", type: "binary", value_on: true, value_off: false, description: "State actions will also be published as 'action' when true (default false)." },
+  ];
+  named("Hall plug").endpoints = { 1: { clusters: { input: ["genBasic", "genOnOff", "haElectricalMeasurement", "seMetering"], output: ["genOta"] }, scenes: [], bindings: ["genOnOff", "haElectricalMeasurement"].map(toCoordinator), configured_reportings: [report("genOnOff", "onOff", 0, 3600, 0), report("haElectricalMeasurement", "activePower", 10, 3600, 5)] } };
+  named("Desk remote").endpoints = { 1: { clusters: { input: ["genBasic", "genPowerCfg"], output: ["genOnOff", "genLevelCtrl", "genScenes", "genOta"] }, scenes: [], bindings: [toCoordinator("genPowerCfg"), ...["genOnOff", "genLevelCtrl"].map((cluster) => ({ cluster, target: { type: "endpoint", ieee_address: named("Kitchen strip").ieee_address, endpoint: 11 } }))], configured_reportings: [report("genPowerCfg", "batteryPercentageRemaining", 3600, 62000, 0)] } };
+  named("Desk remote").definition.options = [{ access: 2, label: "Simulated brightness", name: "simulated_brightness", property: "simulated_brightness", type: "composite", description: "Simulate a brightness value.", features: [] }];
+  const groups = [{ id: 1, friendly_name: "Kitchen lights", members: [{ ieee_address: named("Kitchen strip").ieee_address, endpoint: 11 }], scenes: [{ id: 1, name: "Evening" }] }];
   const sensor = captured.find((d) => d.type !== "Coordinator");
   const states = new Map([[sensor.ieee_address, structuredClone(capture[sensor.friendly_name] ?? {})], ...EXTRA.map((d) => [d.ieee_address, structuredClone(d.state)])]);
   const online = new Map(devices.map((d) => [d.ieee_address, true]));
@@ -165,6 +180,71 @@ export async function startStandin({ port = 0, token = "", availability = false,
       all("bridge/devices", devices);
       return reply({ id: p.id, block: false, force: !!p.force });
     }
+    if (what.startsWith("group/")) {
+      const g = groups.find((x) => x.friendly_name === (p.group ?? p.id ?? p.from) || x.id === (p.group ?? p.id ?? p.from));
+      const done = (data) => { all("bridge/groups", groups); return reply(data); };
+      if (what === "group/add") {
+        if (groups.some((x) => x.friendly_name === p.friendly_name)) return reply({}, `friendly_name '${p.friendly_name}' is already in use`);
+        const id = p.id ?? Math.max(0, ...groups.map((x) => x.id)) + 1;
+        groups.push({ id, friendly_name: p.friendly_name, members: [], scenes: [] });
+        return done({ id, friendly_name: p.friendly_name });
+      }
+      if (!g) return reply({}, `Group '${p.group ?? p.id ?? p.from}' does not exist`);
+      if (what === "group/remove") { groups.splice(groups.indexOf(g), 1); return done({ id: p.id, force: !!p.force }); }
+      if (what === "group/rename") {
+        if (groups.some((x) => x.friendly_name === p.to)) return reply({}, `friendly_name '${p.to}' is already in use`);
+        g.friendly_name = p.to;
+        return done({ from: p.from, to: p.to, homeassistant_rename: false });
+      }
+      if (what === "group/members/add" || what === "group/members/remove") {
+        const d = find(p.device);
+        if (!d) return reply({}, `Device '${p.device}' does not exist`);
+        if (online.get(d.ieee_address) === false) return reply({}, `Failed to ${what.endsWith("add") ? "add" : "remove"} '${d.friendly_name}' ${what.endsWith("add") ? "to" : "from"} '${g.friendly_name}' (Delivery failed)`);
+        g.members = g.members.filter((m) => m.ieee_address !== d.ieee_address);
+        if (what.endsWith("add")) g.members.push({ ieee_address: d.ieee_address, endpoint: Number(Object.keys(d.endpoints)[0] ?? 1) });
+        return done({ device: p.device, endpoint: p.endpoint ?? "default", group: p.group });
+      }
+    }
+    if (what === "device/options") {
+      const d = find(p.id);
+      if (!d) return reply({}, `Device '${p.id}' does not exist`);
+      const from = { ...(info.config.devices[d.ieee_address] ?? {}) };
+      info.config.devices[d.ieee_address] = { friendly_name: d.friendly_name, ...from, ...p.options };
+      all("bridge/info", info);
+      return reply({ from, to: info.config.devices[d.ieee_address], id: p.id, restart_required: false });
+    }
+    if (what === "device/interview" || what === "device/configure") {
+      const d = find(p.id);
+      if (!d) return reply({}, `Device '${p.id}' does not exist`);
+      if (online.get(d.ieee_address) === false) return reply({}, what === "device/interview" ? `interview of '${d.friendly_name}' (${d.ieee_address}) failed: Error: Interview failed because can not get node descriptor` : `Failed to configure (Delivery failed for '${d.network_address}')`);
+      return setTimeout(() => reply({ id: p.id }), 600);
+    }
+    if (what === "device/bind" || what === "device/unbind") {
+      const from = find(p.from);
+      if (!from) return reply({}, `Source device '${p.from}' does not exist`);
+      const to = find(p.to);
+      const group = to ? null : groups.find((g) => g.friendly_name === p.to);
+      if (!to && !group) return reply({}, `Target device or group '${p.to}' does not exist`);
+      if (online.get(from.ieee_address) === false) return reply({}, `Failed to ${what.slice(7)} cluster 'genOnOff' from '${from.friendly_name}' to '${p.to}' (Delivery failed)`);
+      const ep = from.endpoints[String(p.from_endpoint ?? Object.keys(from.endpoints)[0] ?? 1)] ??= { bindings: [], clusters: { input: [], output: [] }, configured_reportings: [], scenes: [] };
+      const can = ["genScenes", "genOnOff", "genLevelCtrl", "lightingColorCtrl", "closuresWindowCovering"].filter((c) => ep.clusters.output.includes(c) || ep.clusters.input.includes(c));
+      const clusters = (p.clusters ?? can).filter((c) => can.includes(c));
+      if (!clusters.length) return reply({}, `Nothing to ${what.slice(7)}`);
+      const same = (b) => (to ? b.target.type === "endpoint" && b.target.ieee_address === to.ieee_address : b.target.type === "group" && b.target.id === group.id);
+      ep.bindings = ep.bindings.filter((b) => !(same(b) && clusters.includes(b.cluster)));
+      if (what === "device/bind") for (const cluster of clusters) ep.bindings.push({ cluster, target: to ? { type: "endpoint", ieee_address: to.ieee_address, endpoint: 1 } : { type: "group", id: group.id } });
+      all("bridge/devices", devices);
+      return reply({ from: p.from, from_endpoint: p.from_endpoint ?? "default", to: p.to, clusters, failed: [] });
+    }
+    if (what === "device/reporting/configure") {
+      const d = find(p.id);
+      if (!d) return reply({}, `Device '${p.id}' does not exist`);
+      const r = Object.values(d.endpoints).flatMap((e) => e.configured_reportings ?? []).find((x) => x.cluster === p.cluster && x.attribute === p.attribute);
+      if (!r) return reply({}, `Device '${d.friendly_name}' does not report ${p.attribute}`);
+      Object.assign(r, { minimum_report_interval: p.minimum_report_interval, maximum_report_interval: p.maximum_report_interval, ...(p.reportable_change !== undefined ? { reportable_change: p.reportable_change } : {}) });
+      all("bridge/devices", devices);
+      return reply({ ...p });
+    }
     if (what === "networkmap") {
       // As a raw map: every router reports who it hears, one link per
       // neighbor: source the neighbor, target the router asked, relationship
@@ -191,7 +271,7 @@ export async function startStandin({ port = 0, token = "", availability = false,
     send("bridge/state", { state: "online" });
     send("bridge/info", info);
     send("bridge/devices", devices);
-    send("bridge/groups", []);
+    send("bridge/groups", groups);
     for (const d of devices) {
       if (d.type === "Coordinator") continue;
       send(d.friendly_name, states.get(d.ieee_address) ?? {});

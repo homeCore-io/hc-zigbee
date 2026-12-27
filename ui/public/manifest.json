@@ -4,6 +4,7 @@
 	"slots": [
 		{ "slot": "plugin.page", "element": "hc-zigbee-page" },
 		{ "slot": "plugin.devices", "element": "hc-zigbee-devices" },
+		{ "slot": "device.section", "element": "hc-zigbee-section" },
 		{ "slot": "plugin.tab", "element": "hc-zigbee-network", "id": "network", "label": "Network" }
 	]
 }
