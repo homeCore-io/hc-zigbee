@@ -1,5 +1,6 @@
 // The parts of homecore-plugin-sdk (plain JavaScript) that hc-matter uses.
 declare module "homecore-plugin-sdk" {
+  export function commandFields(command: unknown): Record<string, unknown>;
   export interface Caller { uid?: string; username?: string; role?: string; scopes?: string[]; kind?: string }
 
   export class StreamContext {

@@ -24,7 +24,7 @@
     "standin": "node standin/standin.mjs"
   },
   "dependencies": {
-    "homecore-plugin-sdk": "git+https://github.com/homeCore-io/hc-plugin-sdk-js.git#v0.4.17",
+    "homecore-plugin-sdk": "git+https://github.com/homeCore-io/hc-plugin-sdk-js.git#v0.4.18",
     "smol-toml": "^1.3.0",
     "ws": "^8.18.0"
   },
