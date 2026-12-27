@@ -7,6 +7,9 @@
 //   adapter      = "192.168.1.50:6638"   # built in: where the Zigbee adapter is (network adapters)
 //   page         = false                 # built in: open Zigbee2MQTT's own page to the network
 //   page_port    = 8485                  # built in: the port that page is on
+//   adapter_user = ""                    # built in: the login of the adapter's own page, to show its status (SMLIGHT)
+//   adapter_password = ""
+//   adapter_page = ""                    # built in: where the adapter's own page is, when not at its address on port 80
 //   adapter_type = "auto"                # built in: ember, zstack, deconz, zigate or zboss if it is not found by itself
 
 import { readFileSync } from "node:fs";
@@ -31,6 +34,11 @@ export interface ZigbeeSettings {
   /** Built in: the adapter as Zigbee2MQTT wants it (tcp://host:port); empty until set. */
   adapter: string;
   adapterType: AdapterType;
+  /** Built in: the login of the adapter's own page, for reading its status; empty when it has none. */
+  adapterUser: string;
+  adapterPassword: string;
+  /** Built in: `host` or `host:port` of the adapter's own page when it is not the adapter's address on port 80. */
+  adapterPage: string;
   /** Built in: whether Zigbee2MQTT's own page is open to the network, and its port. */
   page: boolean;
   pagePort: number;
@@ -91,7 +99,7 @@ export function parseConfig(text: string, path: string): Config {
   const pluginId = typeof hc.plugin_id === "string" && hc.plugin_id ? hc.plugin_id : PLUGIN_ID;
   const mode = z.mode === undefined ? "own" : z.mode;
   if (mode !== "own" && mode !== "builtin") throw new Error('[zigbee] mode must be "own" or "builtin"');
-  for (const k of ["address", "token", "adapter", "adapter_type"]) if (z[k] !== undefined && typeof z[k] !== "string") throw new Error(`[zigbee] ${k} must be a string`);
+  for (const k of ["address", "token", "adapter", "adapter_type", "adapter_user", "adapter_password", "adapter_page"]) if (z[k] !== undefined && typeof z[k] !== "string") throw new Error(`[zigbee] ${k} must be a string`);
   if (z.page !== undefined && typeof z.page !== "boolean") throw new Error("[zigbee] page must be true or false");
   const pagePort = z.page_port === undefined ? DEFAULT_PAGE_PORT : z.page_port;
   if (typeof pagePort !== "number" || !Number.isInteger(pagePort) || pagePort < 1024 || pagePort > 65535) throw new Error("[zigbee] page_port must be a port from 1024 to 65535");
@@ -109,6 +117,9 @@ export function parseConfig(text: string, path: string): Config {
       token: (z.token as string | undefined) ?? "",
       adapter: adapterPort((z.adapter as string | undefined) ?? ""),
       adapterType: adapterTypeOf(z.adapter_type),
+      adapterUser: (z.adapter_user as string | undefined) ?? "",
+      adapterPassword: (z.adapter_password as string | undefined) ?? "",
+      adapterPage: ((z.adapter_page as string | undefined) ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, ""),
       page: z.page === true,
       pagePort,
       dataDir: dataDirFor(path, pluginId),

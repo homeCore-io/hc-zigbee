@@ -54,6 +54,39 @@ address = "192.168.1.20:8080"   # where you open Zigbee2MQTT's page
 token   = ""                    # only if frontend.auth_token is set there
 ```
 
+Or, with homeCore running Zigbee2MQTT itself:
+
+```toml
+[zigbee]
+mode             = "builtin"
+adapter          = "192.168.1.50:6638"   # or mdns://slzb-06
+adapter_type     = "auto"                # auto, ember, zstack, zoh, deconz, zigate, zboss, ezsp
+adapter_user     = ""                    # the adapter's own page login, for its status (SMLIGHT)
+adapter_password = ""
+```
+
+### Adapters
+
+Any network adapter Zigbee2MQTT supports works; the plugin needs its address,
+port and chip. `src/adapters.ts` holds all of it:
+
+- **Finding them.** Adapters announce a Zigbee radio over mDNS (`radio_type` in
+  the txt record: SONOFF as `zigbee-coordinator`, SMLIGHT as `slzb-06`). The
+  `find_adapters` action lists them; Settings shows them as cards.
+- **The type.** Zigbee2MQTT cannot tell a network adapter's chip. With `auto`
+  the plugin takes it from the announcement and refuses to start without one.
+- **Status.** SMLIGHT adapters are read through SLZB-OS's documented HTTP API
+  (v3, falling back to v2): model, firmware, temperature, uptime, link, radios
+  and their modes, restart. Every other adapter is "generic": what Zigbee2MQTT
+  reports, plus a link to its page. Nothing is built on a maker's undocumented
+  interface.
+- **A stand-in.** `node standin/smlight.mjs` answers as an SMLIGHT adapter
+  (`--v2`, `--login user:pass`, `--radios 2`, `--mode router`). Point
+  `adapter_page = "127.0.0.1:8098"` at it to see the status screens without one.
+
+To add a maker: a reader that returns `AdapterStatus`, and a line in
+`watchAdapter()` that recognizes it.
+
 Zigbee2MQTT's page (its `frontend`) must be turned on. Turn on its
 Availability setting too: without it a device that has died looks the same as
 one that is quiet.

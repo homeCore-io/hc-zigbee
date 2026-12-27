@@ -4,6 +4,7 @@
      figures, what needs a look, the coordinator and Zigbee2MQTT, pairing.
      Its devices are on the Devices tab; the full map is the Network tab. -->
 <script>
+	import Adapter from './lib/Adapter.svelte';
 	import Mesh from './lib/Mesh.svelte';
 	import { watchNetwork } from './lib/live.svelte.js';
 	import { adopt, ago, band, failed, families, isRouter } from './lib/zigbee.js';
@@ -81,15 +82,36 @@
 		error = failed(r);
 	}
 
-	const coordinatorFacts = $derived(
-		status
-			? [
-					['Adapter', status.coordinator ?? 'Unknown'],
-					['Channel', status.channel ?? 'Unknown'],
-					['Network', `${routers} ${routers === 1 ? 'router' : 'routers'}, ${nodes.length - routers} battery ${nodes.length - routers === 1 ? 'device' : 'devices'}`]
-				]
-			: []
-	);
+	// ---- the adapter: what Zigbee2MQTT says of it, and what it says of itself ----
+	const own = $derived(status?.engine?.own ?? null);
+	const CHIPS = { ember: 'Silicon Labs', ezsp: 'Silicon Labs', zstack: 'Texas Instruments', zoh: 'Zigbee on Host', deconz: 'ConBee', zigate: 'ZiGate', zboss: 'Nordic', EmberZNet: 'Silicon Labs', zStack3x0: 'Texas Instruments', zStack30x: 'Texas Instruments', zStack12: 'Texas Instruments' };
+	const adapterState = $derived(!status?.connected ? 'idle' : status.adapter_online === false ? 'bad' : 'good');
+	const adapterName = $derived(own?.name || own?.model || (status?.coordinator ? `${CHIPS[status.coordinator] ?? status.coordinator} adapter` : 'Zigbee adapter'));
+	const adapterSub = $derived([own?.model && own.model !== adapterName ? own.model : null, own?.firmware ? `firmware ${own.firmware}` : null, own?.serial ? `serial ${own.serial}` : null].filter(Boolean).join(' · '));
+	const chip = $derived(CHIPS[status?.engine?.adapter_type] ?? CHIPS[status?.coordinator] ?? status?.coordinator ?? null);
+	const where = $derived(status?.engine?.host ? `${status.engine.host}:${status.engine.port}` : null);
+	const LINKS = { ethernet: 'Ethernet', wifi: 'Wi-Fi', usb: 'USB' };
+	const upFor = (s) => {
+		const d = Math.floor(s / 86400);
+		const h = Math.floor((s % 86400) / 3600);
+		const m = Math.floor((s % 3600) / 60);
+		return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${Math.max(1, m)} min`;
+	};
+	// The processor's temperature on a dial from 20 to 90 °C; these run warm, and 75 is where to look.
+	const temp = $derived(typeof own?.temp_c === 'number' ? own.temp_c : null);
+	const tempAt = $derived(temp === null ? 0 : Math.max(0, Math.min(1, (temp - 20) / 70)));
+	const tempBand = $derived(temp === null ? '' : temp >= 80 ? 'bad' : temp >= 70 ? 'warn' : 'good');
+	const ARC = 2 * Math.PI * 30 * 0.75;
+	const mine = (r) => own?.radio === r.n;
+	const modeWords = (m) => (m ? m.replaceAll('_', ' ') : 'mode unknown');
+	async function restartAdapter() {
+		const ok = await hc.ui.confirm({ title: 'Restart the adapter?', body: 'The adapter itself restarts. Zigbee stops for about a minute, then Zigbee2MQTT picks it up again. Devices stay paired.', go: 'Restart' });
+		if (!ok) return;
+		busy = 'adapter';
+		const r = await hc.action('restart_adapter');
+		busy = '';
+		error = failed(r) && `The adapter was not restarted: ${failed(r)}`;
+	}
 	const engineFacts = $derived(status ? [['Version', status.version ?? 'Unknown'], ['Address', status.address ?? 'Not set'], ['Availability', status.availability_on ? 'On' : 'Off: a dead device looks the same as a quiet one']] : []);
 </script>
 
@@ -208,11 +230,63 @@
 	<div class="pair">
 		<section class="hc-panel">
 			<div class="hc-panel-head">
-				<h2>Coordinator</h2>
+				<h2>Adapter</h2>
 				<span class="hc-state tag {!status ? 'info' : !status.connected ? 'off' : status.adapter_online === false ? 'bad' : 'good'}">{!status ? 'Asking' : !status.connected ? 'Unknown' : status.adapter_online === false ? 'Lost' : 'Connected'}</span>
 			</div>
-			{#if coordinatorFacts.length}
-				<dl class="hc-kv">{#each coordinatorFacts as [k, v] (k)}<dt>{k}</dt><dd>{v}</dd>{/each}</dl>
+			{#if status}
+				<div class="adapter">
+					<Adapter state={adapterState} radios={own?.radios?.length || 1} link={own?.link ?? 'ethernet'} size={104} />
+					<div class="who">
+						<strong>{adapterName}</strong>
+						{#if adapterSub}<span class="hc-small">{adapterSub}</span>{/if}
+						<span class="chips">
+							{#if chip}<span class="hc-chip">{chip}</span>{/if}
+							{#if status.coordinator_firmware}<span class="hc-chip">Radio firmware {status.coordinator_firmware}</span>{/if}
+							<span class="hc-chip">Channel {status.channel ?? '?'}</span>
+							{#if own?.link}<span class="hc-chip">{LINKS[own.link]}{own.link_speed ? ` ${own.link_speed} Mbit` : ''}</span>{/if}
+							{#if where}<span class="hc-chip mono">{where}</span>{/if}
+						</span>
+					</div>
+					{#if temp !== null}
+						<div class={['dial', tempBand]} role="img" aria-label="Adapter temperature {temp} degrees Celsius">
+							<svg viewBox="0 0 72 72" width="84" height="84" aria-hidden="true">
+								<circle class="track" cx="36" cy="36" r="30" stroke-dasharray="{ARC} 999" transform="rotate(135 36 36)" />
+								<circle class="fill" cx="36" cy="36" r="30" stroke-dasharray="{ARC * tempAt} 999" transform="rotate(135 36 36)" />
+							</svg>
+							<span class="dial-v">{Math.round(temp)}°</span>
+							<span class="dial-k">processor</span>
+						</div>
+					{/if}
+				</div>
+				{#if own?.radios?.length > 1 || (own?.radios?.length === 1 && own.radios[0].chip)}
+					<ul class="radios" aria-label="The adapter's radios">
+						{#each own.radios as r (r.n)}
+							<li class={['radio', { mine: mine(r), wrong: mine(r) && r.mode && r.mode !== 'coordinator' }]}>
+								<span class="rn">{r.n}</span>
+								<span class="rb"><strong>{r.chip ?? `Radio ${r.n}`}</strong><span class="hc-small">{modeWords(r.mode)}{r.port ? ` · port ${r.port}` : ''}{r.firmware ? ` · ${r.firmware}` : ''}</span></span>
+								{#if mine(r)}<span class="hc-state tag {r.mode && r.mode !== 'coordinator' ? 'bad' : 'good'}">Zigbee2MQTT</span>{/if}
+							</li>
+						{/each}
+					</ul>
+				{/if}
+				<dl class="hc-kv">
+					<dt>Network</dt>
+					<dd>{routers} {routers === 1 ? 'router' : 'routers'}, {nodes.length - routers} battery {nodes.length - routers === 1 ? 'device' : 'devices'}</dd>
+					{#if typeof own?.uptime_s === 'number'}<dt>Running for</dt><dd>{upFor(own.uptime_s)}</dd>{/if}
+				</dl>
+				{#if own?.problem}
+					<div class="hc-notice" role="status"><span class="hc-notice-text">The adapter’s own status is not shown: {own.problem}.{own.needs_login ? ' Enter its login in Settings.' : ''}</span>{#if own.needs_login && admin}<button class="hc-btn small" onclick={() => go('settings')}>Settings</button>{/if}</div>
+				{/if}
+				{#if own?.page || (own?.driver === 'smlight' && admin)}
+					<ul class="hc-list foot">
+						{#if own.page}
+							<li class="hc-item"><span class="hc-item-body">The adapter’s own page<span class="hc-small">Its firmware, modes and network settings are changed there.</span></span><a class="hc-btn small" href={own.page} target="_blank" rel="noopener noreferrer">Open</a></li>
+						{/if}
+						{#if own.driver === 'smlight' && admin && !own.needs_login}
+							<li class="hc-item"><span class="hc-item-body">Restart the adapter<span class="hc-small">Zigbee stops for about a minute. Devices stay paired.</span></span><button class="hc-btn small" disabled={busy === 'adapter'} onclick={restartAdapter}>Restart</button></li>
+						{/if}
+					</ul>
+				{/if}
 			{:else}<div class="hc-panel-body"><span class="hc-small">Asking the plugin</span></div>{/if}
 		</section>
 		<section class="hc-panel">
@@ -426,11 +500,132 @@
 	.foot {
 		border-top: 1px solid var(--line);
 	}
+	.adapter {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-4);
+		padding: var(--space-4);
+	}
+	.who {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		flex: 1 1 180px;
+		min-width: 0;
+	}
+	.who strong {
+		font-size: 15px;
+		overflow-wrap: anywhere;
+	}
+	.chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		margin-top: var(--space-2);
+	}
+	.mono {
+		font-variant-numeric: tabular-nums;
+	}
+	.dial {
+		position: relative;
+		display: grid;
+		place-items: center;
+		width: 84px;
+		height: 84px;
+		flex: none;
+	}
+	.dial svg {
+		position: absolute;
+		inset: 0;
+	}
+	.dial circle {
+		fill: none;
+		stroke-width: 6;
+		stroke-linecap: round;
+	}
+	.dial .track {
+		stroke: var(--track-off);
+	}
+	.dial .fill {
+		stroke: var(--state-good);
+		transition: stroke-dasharray var(--quick, 200ms);
+	}
+	.dial.warn .fill {
+		stroke: var(--accent);
+	}
+	.dial.bad .fill {
+		stroke: var(--state-bad);
+	}
+	.dial-v {
+		font-size: 20px;
+		font-weight: 600;
+		line-height: 1;
+		margin-top: 4px;
+	}
+	.dial-k {
+		position: absolute;
+		bottom: -2px;
+		font-size: 11px;
+		color: var(--ink-muted);
+	}
+	.hc-chip {
+		white-space: nowrap;
+	}
+	.radios {
+		list-style: none;
+		margin: 0;
+		padding: 0 var(--space-4) var(--space-3);
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+		gap: var(--space-2);
+	}
+	.radio {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-3);
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--line);
+		border-radius: var(--r-m);
+		background: var(--surface-2);
+	}
+	.radio.mine {
+		border-color: var(--state-good);
+	}
+	.radio.wrong {
+		border-color: var(--state-bad);
+	}
+	.rn {
+		display: grid;
+		place-items: center;
+		width: 24px;
+		height: 24px;
+		border-radius: var(--r-pill);
+		background: var(--tint);
+		font-size: 12px;
+		font-weight: 600;
+		flex: none;
+	}
+	.rb {
+		display: flex;
+		flex-direction: column;
+		flex: 1 1 150px;
+		min-width: 0;
+	}
+	.rb strong {
+		font-size: 13px;
+	}
 	.pair {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+		grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr);
 		gap: var(--space-4);
 		align-items: start;
+	}
+	@media (max-width: 980px) {
+		.pair {
+			grid-template-columns: minmax(0, 1fr);
+		}
 	}
 	@media (max-width: 720px) {
 		.hero {

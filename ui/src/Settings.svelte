@@ -5,6 +5,7 @@
      itself. Each group saves on its own; a change that needs a restart says
      so, and the restart is one button. -->
 <script>
+	import Adapter from './lib/Adapter.svelte';
 	import { adopt, failed } from './lib/zigbee.js';
 
 	let { host: hc } = $props();
@@ -48,13 +49,52 @@
 	let pageToken = $state('');
 	let configError = $state('');
 	const ADAPTERS = [
-		['auto', 'Find it'],
+		['auto', 'As the adapter announces'],
 		['ember', 'Silicon Labs (ember)'],
 		['zstack', 'Texas Instruments (zstack)'],
+		['zoh', 'Zigbee on Host (zoh)'],
 		['deconz', 'ConBee (deconz)'],
 		['zigate', 'ZiGate'],
-		['zboss', 'Nordic (zboss)']
+		['zboss', 'Nordic (zboss)'],
+		['ezsp', 'Silicon Labs, older firmware (ezsp)']
 	];
+	const CHIP = { ember: 'Silicon Labs', ezsp: 'Silicon Labs', zstack: 'Texas Instruments', zoh: 'Zigbee on Host', deconz: 'ConBee', zigate: 'ZiGate', zboss: 'Nordic' };
+	const MAKER = { smlight: 'SMLIGHT', sonoff: 'SONOFF', other: 'Zigbee adapter' };
+
+	// ---- adapters announcing themselves on the network ----
+	let found = $state(null);
+	let scanning = $state(false);
+	let scanError = $state('');
+	let checked = $state(null);
+	const bare = (a) => a.trim().replace(/^tcp:\/\//i, '');
+	const using = (a) => bare(adapter) === bare(a.address) || bare(adapter) === `${a.host}:${a.port}`;
+	async function scan() {
+		if (scanning) return;
+		scanning = true;
+		scanError = '';
+		const r = await hc.query('find_adapters');
+		scanning = false;
+		scanError = failed(r) || '';
+		if (!scanError) found = r.data.adapters ?? [];
+	}
+	function use(a) {
+		adapter = bare(a.address);
+		if (a.type) adapterType = a.type;
+		checked = null;
+	}
+	async function check() {
+		busy = 'check';
+		checked = null;
+		const r = await hc.query('check_adapter', { address: adapter.trim() });
+		busy = '';
+		checked = failed(r) ? { ok: false, why: failed(r) } : r.data;
+	}
+	// The adapter's own login, for the ones that show their status (SMLIGHT).
+	let adapterUser = $state('');
+	let savedAdapterUser = $state('');
+	let adapterPassword = $state('');
+	let hasAdapterPassword = $state(false);
+	const wantsLogin = $derived(engine?.own?.driver === 'smlight' || (found ?? []).some((a) => a.maker === 'smlight' && using(a)) || !!savedAdapterUser);
 	const engine = $derived(status?.engine ?? null);
 	const engineWords = $derived(
 		!engine
@@ -84,10 +124,12 @@
 		savedAddress = address = String(cfg.address ?? '');
 		hasToken = !!cfg.token;
 		savedMode = mode = cfg.mode === 'builtin' ? 'builtin' : 'own';
-		savedAdapter = adapter = String(cfg.adapter ?? '');
+		savedAdapter = adapter = String(cfg.adapter ?? '').replace(/^tcp:\/\//i, '');
 		savedAdapterType = adapterType = String(cfg.adapter_type ?? 'auto');
 		savedPage = page = cfg.page === true;
 		savedPagePort = pagePort = Number(cfg.page_port ?? 8485);
+		savedAdapterUser = adapterUser = String(cfg.adapter_user ?? '');
+		hasAdapterPassword = !!cfg.adapter_password;
 	}
 	$effect(() => {
 		if (hc && admin) void readConfig();
@@ -138,7 +180,7 @@
 	const count = (s) =>
 		s.id !== 'connection'
 			? pending(s).length
-			: Number(mode !== savedMode || (mode === 'own' ? address.trim() !== savedAddress || token !== '' : adapter.trim() !== savedAdapter || adapterType !== savedAdapterType || page !== savedPage || (page && Number(pagePort) !== savedPagePort)));
+			: Number(mode !== savedMode || (mode === 'own' ? address.trim() !== savedAddress || token !== '' : adapter.trim() !== savedAdapter || adapterType !== savedAdapterType || adapterUser.trim() !== savedAdapterUser || adapterPassword !== '' || page !== savedPage || (page && Number(pagePort) !== savedPagePort)));
 	const words = (v) => (v === null || v === undefined || v === '' ? 'not set' : Array.isArray(v) ? v.join(', ') || 'none' : typeof v === 'boolean' ? (v ? 'on' : 'off') : String(v));
 
 	let busy = $state('');
@@ -190,6 +232,9 @@
 		const builtin = mode === 'builtin';
 		if (!builtin && !a) return void (error = 'Give the address you open Zigbee2MQTT’s page at.');
 		if (builtin && !adapter.trim()) return void (error = 'Give the address of the Zigbee adapter, such as 192.168.1.50:6638.');
+		// Zigbee2MQTT cannot tell a network adapter's chip: it is announced, or chosen here.
+		if (builtin && adapterType === 'auto' && !/^mdns:/i.test(adapter.trim()) && !/^\//.test(adapter.trim()) && !(found ?? []).some((f) => using(f) && f.type))
+			return void (error = 'Choose the adapter type: this adapter is not announcing its chip on the network, and Zigbee2MQTT cannot tell it for a network adapter.');
 		const port = Number(pagePort);
 		if (builtin && page && !(Number.isInteger(port) && port >= 1024 && port <= 65535)) return void (error = 'Give the page a port from 1024 to 65535.');
 		if (builtin && savedMode !== 'builtin') {
@@ -203,7 +248,7 @@
 		busy = 'save';
 		said = '';
 		error = '';
-		const w = await hc.config.patch('zigbee', builtin ? { mode, adapter: adapter.trim(), adapter_type: adapterType, page, page_port: page ? port : savedPagePort } : { mode, address: a, ...(token ? { token } : {}) });
+		const w = await hc.config.patch('zigbee', builtin ? { mode, adapter: adapter.trim(), adapter_type: adapterType, adapter_user: adapterUser.trim(), ...(adapterPassword ? { adapter_password: adapterPassword } : {}), page, page_port: page ? port : savedPagePort } : { mode, address: a, ...(token ? { token } : {}) });
 		if (!w.ok) {
 			busy = '';
 			return void (error = `The address was not saved: ${w.error}`);
@@ -212,9 +257,14 @@
 		busy = '';
 		if (!r.ok) return void (error = `The address is saved, but the plugin did not restart to use it (${r.error}). Restart it from the top of this page.`);
 		token = '';
+		adapterPassword = '';
 		said = builtin ? 'Saved. The plugin is restarting and starts Zigbee2MQTT on that adapter; the first start takes up to a minute.' : 'Saved. The plugin is restarting and connects to that address.';
 		await readConfig();
 	}
+
+	$effect(() => {
+		if (hc && picked === 'connection' && mode === 'builtin' && found === null && !scanning) void scan();
+	});
 
 	// ---- backups ----
 	let kept = $state(null);
@@ -376,19 +426,65 @@
 						}}
 					>
 						{#if mode === 'builtin'}
+							<div class="finder">
+								<div class="finder-head">
+									<span><strong>On your network</strong><span class="hc-small">{scanning ? 'Listening for adapters announcing themselves' : found === null ? 'Not looked yet' : found.length ? `${found.length} ${found.length === 1 ? 'adapter' : 'adapters'} announcing ${found.length === 1 ? 'itself' : 'themselves'}` : 'None heard'}</span></span>
+									<button type="button" class="hc-btn small quiet" disabled={scanning} onclick={scan}>{scanning ? 'Looking' : 'Look again'}</button>
+								</div>
+								{#if scanError}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">The network could not be searched: {scanError}</span></div>{/if}
+								{#if scanning && !found?.length}
+									<div class="finding" role="status"><Adapter state="scan" size={88} /><span class="hc-small">Adapters answer within a few seconds.</span></div>
+								{:else if found?.length}
+									<ul class="found">
+										{#each found as a (a.address)}
+											<li>
+												<button type="button" class={['card', { on: using(a) }]} aria-pressed={using(a)} disabled={!admin} onclick={() => use(a)}>
+													<Adapter state={using(a) && engine?.state === 'running' ? 'good' : 'idle'} size={72} />
+													<span class="card-b">
+														<strong>{a.name}</strong>
+														<span class="hc-small">{MAKER[a.maker]} · {a.type ? CHIP[a.type] : `${a.radio} radio`}</span>
+														<span class="hc-small mono">{bare(a.address)}</span>
+														{#if a.serial}<span class="hc-small">Serial {a.serial}</span>{/if}
+													</span>
+													<span class={['hc-state', 'tag', using(a) ? 'good' : 'off']}>{using(a) ? (savedAdapter && bare(savedAdapter) === bare(adapter) ? 'In use' : 'Chosen') : 'Use this'}</span>
+												</button>
+												{#if !a.type}<span class="hc-small low">It announces a {a.radio} radio, which Zigbee2MQTT does not list; choose the type below.</span>{/if}
+											</li>
+										{/each}
+									</ul>
+								{:else if found}
+									<div class="hc-empty"><strong>No adapter announced itself</strong><span>Enter its address below. An adapter is only heard when this plugin’s runtime is on the same network as it and uses the host’s network, and when the adapter has mDNS turned on.</span></div>
+								{/if}
+							</div>
 							<ul class="hc-list">
 								<li class="hc-item set">
-									<span class="hc-item-body">Adapter address<span class="hc-small">The network address of your Zigbee adapter, such as 192.168.1.50:6638. A wired adapter is steadier than one on Wi-Fi.</span></span>
-									<span class="ctl"><input class="hc-input" aria-label="Adapter address" placeholder="192.168.1.50:6638" disabled={!admin} bind:value={adapter} /></span>
+									<span class="hc-item-body"
+										>Adapter address<span class="hc-small">The network address of your Zigbee adapter, such as 192.168.1.50:6638. A wired adapter is steadier than one on Wi-Fi.</span>
+										{#if checked}<span class={['hc-small', checked.ok ? 'fine' : 'low']} role="status">{checked.ok ? (checked.in_use ? 'Zigbee2MQTT is connected to it now.' : 'It answers.') : `It does not answer: ${checked.why}.`}</span>{/if}
+									</span>
+									<span class="ctl tok"
+										><input class="hc-input" aria-label="Adapter address" placeholder="192.168.1.50:6638" disabled={!admin} bind:value={adapter} oninput={() => (checked = null)} />
+										<button type="button" class="hc-btn small quiet" disabled={busy !== '' || !adapter.trim()} onclick={check}>{busy === 'check' ? 'Checking' : 'Check'}</button></span
+									>
 								</li>
 								<li class="hc-item set">
-									<span class="hc-item-body">Adapter type<span class="hc-small">Set it when Zigbee2MQTT cannot tell the adapter’s chip by itself. The SONOFF Dongle Max and other Silicon Labs adapters are ember.</span></span>
+									<span class="hc-item-body">Adapter type<span class="hc-small">The adapter’s chip. Picking an adapter above sets it. SONOFF Dongle Max and SMLIGHT M models are Silicon Labs; most other SMLIGHT models are Texas Instruments.</span></span>
 									<span class="ctl"
 										><select class="hc-select" aria-label="Adapter type" disabled={!admin} bind:value={adapterType}
 											>{#each ADAPTERS as [value, label] (value)}<option {value}>{label}</option>{/each}</select
 										></span
 									>
 								</li>
+								{#if wantsLogin}
+									<li class="hc-item set">
+										<span class="hc-item-body">Adapter login<span class="hc-small">The user name of the adapter’s own page, if you set a password there. homeCore uses it only to show the adapter’s status on Overview.</span></span>
+										<span class="ctl"><input class="hc-input" aria-label="Adapter login" placeholder="admin" autocomplete="off" disabled={!admin} bind:value={adapterUser} /></span>
+									</li>
+									<li class="hc-item set">
+										<span class="hc-item-body">Adapter password<span class="hc-small">{hasAdapterPassword ? 'One is saved; type a new one to replace it.' : 'None is saved.'}</span></span>
+										<span class="ctl"><input class="hc-input" type="password" autocomplete="new-password" aria-label="Adapter password" placeholder={hasAdapterPassword ? 'Unchanged' : 'None'} disabled={!admin} bind:value={adapterPassword} /></span>
+									</li>
+								{/if}
 								<li class="hc-item set">
 									<span class="hc-item-body">Zigbee2MQTT’s own page<span class="hc-small">Everything is here in homeCore, but its own page can be opened to your network too. Once saved, an administrator opens it from here.</span></span>
 									<span class="ctl"><input type="checkbox" class="hc-switch" aria-label="Open Zigbee2MQTT’s own page" disabled={!admin} bind:checked={page} /></span>
@@ -511,6 +607,78 @@
 </div>
 
 <style>
+	.finder {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-3);
+		padding: var(--space-4);
+		border-bottom: 1px solid var(--line);
+	}
+	.finder-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-3);
+	}
+	.finder-head > span {
+		display: flex;
+		flex-direction: column;
+	}
+	.finding {
+		display: flex;
+		align-items: center;
+		gap: var(--space-4);
+		padding: var(--space-2) 0;
+	}
+	.found {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+		gap: var(--space-3);
+	}
+	.found li {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+	}
+	.card {
+		display: flex;
+		align-items: center;
+		gap: var(--space-3);
+		width: 100%;
+		padding: var(--space-3);
+		text-align: left;
+		font: inherit;
+		color: inherit;
+		background: var(--surface-2);
+		border: 1px solid var(--line);
+		border-radius: var(--r-l);
+		cursor: pointer;
+	}
+	.card:hover:not(:disabled) {
+		border-color: var(--line-strong);
+	}
+	.card.on {
+		border-color: var(--accent);
+		background: var(--tint);
+	}
+	.card-b {
+		display: flex;
+		flex-direction: column;
+		flex: 1;
+		min-width: 0;
+	}
+	.card-b strong {
+		overflow-wrap: anywhere;
+	}
+	.mono {
+		font-variant-numeric: tabular-nums;
+	}
+	.fine {
+		color: var(--state-good-ink);
+	}
 	.tok {
 		display: flex;
 		gap: 8px;
