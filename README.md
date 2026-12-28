@@ -3,15 +3,23 @@
 Zigbee devices in [homeCore](https://github.com/homeCore-io/homeCore), through
 [Zigbee2MQTT](https://www.zigbee2mqtt.io).
 
-Status: early. It connects to a Zigbee2MQTT you run, with its own Overview and
-a live map of the network. Running Zigbee2MQTT inside homeCore, and the
-Groups, Settings and device screens, are not built yet.
+![The Overview: who is answering, signal, batteries and the adapter](docs/overview.png)
+
+Use the Zigbee2MQTT you already run, or let homeCore run one for you against a
+network adapter such as a SONOFF Dongle Max or an SMLIGHT SLZB-06. Either way
+you pair devices, manage groups, change every Zigbee2MQTT setting and watch
+the network from homeCore, without opening Zigbee2MQTT's own page.
+
+![The Network tab: a live map of the mesh](docs/network.png)
+
+Setting it up is in the docs: https://homecore.io/docs/plugins/zigbee
 
 ## How it works
 
 ```
 homeCore ── MQTT ── hc-zigbee ── web socket ── Zigbee2MQTT ── adapter ── devices
-                    (this plugin)              (yours)
+                    (this plugin)              (yours, or one
+                                                homeCore runs)
 ```
 
 - **Zigbee2MQTT** does the Zigbee work: pairing, each device's state, and what
@@ -19,6 +27,10 @@ homeCore ── MQTT ── hc-zigbee ── web socket ── Zigbee2MQTT ─�
 - **hc-zigbee** connects to the web socket Zigbee2MQTT's own page uses. It gets
   every device and its last state on connect, then each change as it happens.
   Your MQTT broker is not used, and nothing changes in your Zigbee2MQTT.
+- **Built in** (`mode = "builtin"`), the plugin starts Zigbee2MQTT itself from
+  an engine homeCore downloads, writes its configuration, and restarts it if
+  it stops. Zigbee2MQTT is run as it ships: the plugin wraps no code around
+  its internals, so a new Zigbee2MQTT release needs only a new engine.
 - **Devices** are built from the feature list Zigbee2MQTT publishes for each
   device (`exposes`), so a model it learns tomorrow needs no plugin update.
   Features homeCore has a shared name for are converted (`brightness_pct` 0 to
