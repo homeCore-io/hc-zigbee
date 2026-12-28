@@ -46,6 +46,13 @@
 	let savedPage = $state(false);
 	let pagePort = $state(8485);
 	let savedPagePort = $state(8485);
+	let portUnset = $state(false);
+	$effect(() => {
+		if (portUnset && engine?.page_port_default) {
+			portUnset = false;
+			savedPagePort = pagePort = engine.page_port_default;
+		}
+	});
 	let pageToken = $state('');
 	let configError = $state('');
 	const ADAPTERS = [
@@ -119,7 +126,7 @@
 			// what it says it is running on is the same thing.
 			const st = await hc.query('status');
 			const e = failed(st) ? null : st.data?.engine;
-			cfg = e ? { mode: 'builtin', adapter: e.adapter ?? '', adapter_type: e.adapter_type, page: !!e.page, page_port: e.page?.port } : {};
+			cfg = e ? { mode: 'builtin', adapter: e.adapter ?? '', adapter_type: e.adapter_type, page: !!e.page || !!e.page_port_taken, page_port: e.page_port } : {};
 		}
 		savedAddress = address = String(cfg.address ?? '');
 		hasToken = !!cfg.token;
@@ -127,6 +134,8 @@
 		savedAdapter = adapter = String(cfg.adapter ?? '').replace(/^tcp:\/\//i, '');
 		savedAdapterType = adapterType = String(cfg.adapter_type ?? 'auto');
 		savedPage = page = cfg.page === true;
+		// With no port saved, a copy's default is its own (8486 for the second), which the plugin reports.
+		portUnset = cfg.page_port === undefined;
 		savedPagePort = pagePort = Number(cfg.page_port ?? 8485);
 		savedAdapterUser = adapterUser = String(cfg.adapter_user ?? '');
 		hasAdapterPassword = !!cfg.adapter_password;
@@ -493,6 +502,13 @@
 									<li class="hc-item set">
 										<span class="hc-item-body">Page port<span class="hc-small">The port its page is on. If the plugin runs in a container, that port must be published too.</span></span>
 										<span class="ctl"><input class="hc-input" type="number" min="1024" max="65535" aria-label="Page port" disabled={!admin} bind:value={pagePort} /></span>
+									</li>
+								{/if}
+								{#if savedPage && page && engine?.page_port_taken}
+									<li class="hc-item set">
+										<span class="hc-item-body"
+											>Page not open<span class="hc-small">Port {engine.page_port} is in use by another program on that machine, so the page was not opened. Zigbee itself runs as usual. Choose another port and save.</span></span
+										>
 									</li>
 								{/if}
 								{#if savedPage && page && engine?.page}

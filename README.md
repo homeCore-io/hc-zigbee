@@ -103,6 +103,17 @@ Zigbee2MQTT's page (its `frontend`) must be turned on. Turn on its
 Availability setting too: without it a device that has died looks the same as
 one that is quiet.
 
+### A second Zigbee network
+
+One copy of the plugin runs one adapter and one network. For a second
+network (another building, a second adapter), add the plugin again in
+**Settings › Plugins › Add a plugin**: homeCore 0.3.22 or later installs it as
+`plugin.zigbee-2`, with its own page, settings, backups and devices
+(`zigbee-2.<address>`). Each copy keeps its own Zigbee2MQTT data and speaks
+under its own MQTT topics (`zigbee2mqtt-2`), and its page port defaults to
+one up from the first (8486). Give each copy a different adapter: an adapter
+serves one Zigbee2MQTT at a time.
+
 ## Development
 
 ```sh

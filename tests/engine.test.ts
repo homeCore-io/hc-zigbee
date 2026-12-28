@@ -4,13 +4,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
-import { Engine, adapterPort, engineEnv, engineVersion, firstConfig, linkSecrets, logLine, type EngineSettings } from "../src/engine.js";
+import { portFree, Engine, adapterPort, engineEnv, engineVersion, firstConfig, linkSecrets, logLine, type EngineSettings } from "../src/engine.js";
 import { Z2mLink } from "../src/link.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ENGINE = join(here, "..", "standin", "engine");
 const settings = (over: Partial<EngineSettings> = {}): EngineSettings => ({
-  engineDir: ENGINE, dataDir: "/data/z", broker: { host: "10.0.0.2", port: 1883, user: "plugin.zigbee", password: "s3cret" },
+  engineDir: ENGINE, dataDir: "/data/z", broker: { host: "10.0.0.2", port: 1883, user: "plugin.zigbee", password: "s3cret" }, baseTopic: "zigbee2mqtt",
   adapter: "tcp://192.168.1.50:6638", adapterType: "ember", port: 41234, token: "t0k3n-secret", ...over,
 });
 
@@ -138,4 +138,22 @@ describe("running it", () => {
     expect(engine.why).toContain("Error while opening socket to tcp://refused:6638");
     expect(said.some((s) => s.level === "warn" && /starting it again in 2 s/.test(s.message))).toBe(true);
   }, 15_000);
+});
+
+describe("a copy of the plugin", () => {
+  it("speaks under its own topics, in the first file and at every start", () => {
+    const s = settings({ baseTopic: "zigbee2mqtt-2" });
+    expect(firstConfig(s)).toContain("base_topic: zigbee2mqtt-2");
+    expect(engineEnv(s).ZIGBEE2MQTT_CONFIG_MQTT_BASE_TOPIC).toBe("zigbee2mqtt-2");
+    expect(engineEnv(settings()).ZIGBEE2MQTT_CONFIG_MQTT_BASE_TOPIC).toBe("zigbee2mqtt");
+  });
+
+  it("sees a page port another program holds", async () => {
+    const { createServer } = await import("node:net");
+    const srv = createServer();
+    const port = await new Promise<number>((r) => srv.listen(0, "0.0.0.0", () => r((srv.address() as { port: number }).port)));
+    expect(await portFree(port)).toBe(false);
+    await new Promise((r) => srv.close(r));
+    expect(await portFree(port)).toBe(true);
+  });
 });

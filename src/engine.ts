@@ -30,6 +30,8 @@ export interface EngineSettings {
   /** Zigbee2MQTT's data folder: configuration.yaml, its database, its backups. */
   dataDir: string;
   broker: { host: string; port: number; user: string; password?: string };
+  /** The MQTT topics it speaks under: zigbee2mqtt, or a copy's own (zigbee2mqtt-2). */
+  baseTopic: string;
   /** Where the adapter is: tcp://192.168.1.50:6638, mdns://slzb-06, or a serial device. */
   adapter: string;
   adapterType: AdapterType;
@@ -64,7 +66,7 @@ export function firstConfig(s: EngineSettings): string {
     "# plugin at every start and win over what is written here.",
     "mqtt:",
     `  server: ${quote(`mqtt://${s.broker.host}:${s.broker.port}`)}`,
-    "  base_topic: zigbee2mqtt",
+    `  base_topic: ${s.baseTopic}`,
     "serial:",
     `  port: ${quote(s.adapter)}`,
     ...(s.adapterType === "auto" ? [] : [`  adapter: ${s.adapterType}`]),
@@ -102,6 +104,8 @@ export function engineEnv(s: EngineSettings): Record<string, string> {
     ZIGBEE2MQTT_CONFIG_MQTT_SERVER: `mqtt://${s.broker.host}:${s.broker.port}`,
     ZIGBEE2MQTT_CONFIG_MQTT_USER: s.broker.user,
     ZIGBEE2MQTT_CONFIG_MQTT_CLIENT_ID: `${s.broker.user}.zigbee2mqtt`,
+    // The only topics homeCore's broker lets this copy use.
+    ZIGBEE2MQTT_CONFIG_MQTT_BASE_TOPIC: s.baseTopic,
     ZIGBEE2MQTT_CONFIG_SERIAL_PORT: s.adapter,
     ZIGBEE2MQTT_CONFIG_FRONTEND_HOST: s.open ? "0.0.0.0" : "127.0.0.1",
     ZIGBEE2MQTT_CONFIG_FRONTEND_PORT: String(s.port),
@@ -132,6 +136,15 @@ export function engineVersion(engineDir: string): string | null {
  * setting it is given, writes it into its configuration.yaml. The port is
  * any free one, new at each start.
  */
+/** Whether a port can be listened on from the network right now. */
+export function portFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const srv = createServer();
+    srv.once("error", () => resolve(false));
+    srv.listen(port, "0.0.0.0", () => srv.close(() => resolve(true)));
+  });
+}
+
 export async function linkSecrets(dataDir: string): Promise<{ port: number; token: string }> {
   const file = join(dataDir, "page-token");
   let token = "";
