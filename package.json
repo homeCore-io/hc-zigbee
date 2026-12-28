@@ -1,6 +1,6 @@
 {
   "name": "hc-zigbee",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zigbee devices in homeCore, through Zigbee2MQTT",
   "license": "MIT OR Apache-2.0",
   "type": "module",
