@@ -6,7 +6,7 @@
 //   token   = ""                     # only if frontend.auth_token is set in Zigbee2MQTT
 //   adapter      = "192.168.1.50:6638"   # built in: where the Zigbee adapter is (network adapters)
 //   page         = false                 # built in: open Zigbee2MQTT's own page to the network
-//   page_port    = 8485                  # built in: the port that page is on
+//   page_port    = 8485                  # built in: the port that page is on (a copy's default is one up: 8486, 8487)
 //   adapter_user = ""                    # built in: the login of the adapter's own page, to show its status (SMLIGHT)
 //   adapter_password = ""
 //   adapter_page = ""                    # built in: where the adapter's own page is, when not at its address on port 80
@@ -92,6 +92,31 @@ function adapterTypeOf(v: unknown): AdapterType {
 /** Where Zigbee2MQTT's own page is served when it is opened to the network. */
 export const DEFAULT_PAGE_PORT = 8485;
 
+/**
+ * What a copy of the plugin adds to the package's name: `-2` for
+ * plugin.zigbee-2, `-barn` for a copy named plugin.barn, nothing for the
+ * first. homeCore marks a copy's MQTT topics the same way
+ * (hc_api::topic_access::copy_branches), so the two must agree.
+ */
+export function copyMark(pluginId: string): string {
+  if (pluginId === PLUGIN_ID) return "";
+  const base = PLUGIN_ID.replace(/^plugin\./, "");
+  const instance = pluginId.replace(/^plugin\./, "");
+  const rest = instance.startsWith(`${base}-`) ? instance.slice(base.length) : "";
+  return rest.length > 1 ? rest : `-${instance}`;
+}
+
+/** The MQTT topics a built-in Zigbee2MQTT speaks under: each copy has its own, which homeCore's broker gives it alone. */
+export function baseTopicFor(pluginId: string): string {
+  return `zigbee2mqtt${copyMark(pluginId)}`;
+}
+
+/** A copy's page port when none is set: 8486 for the second, 8487 for the third, so two networks' pages never start on one port. */
+export function defaultPagePort(pluginId: string): number {
+  const n = /^-(\d{1,2})$/.exec(copyMark(pluginId));
+  return DEFAULT_PAGE_PORT + (n ? Number(n[1]) - 1 : 0);
+}
+
 export function parseConfig(text: string, path: string): Config {
   const doc = parse(text) as Record<string, unknown>;
   const hc = (doc.homecore ?? {}) as Record<string, unknown>;
@@ -101,7 +126,7 @@ export function parseConfig(text: string, path: string): Config {
   if (mode !== "own" && mode !== "builtin") throw new Error('[zigbee] mode must be "own" or "builtin"');
   for (const k of ["address", "token", "adapter", "adapter_type", "adapter_user", "adapter_password", "adapter_page"]) if (z[k] !== undefined && typeof z[k] !== "string") throw new Error(`[zigbee] ${k} must be a string`);
   if (z.page !== undefined && typeof z.page !== "boolean") throw new Error("[zigbee] page must be true or false");
-  const pagePort = z.page_port === undefined ? DEFAULT_PAGE_PORT : z.page_port;
+  const pagePort = z.page_port === undefined ? defaultPagePort(pluginId) : z.page_port;
   if (typeof pagePort !== "number" || !Number.isInteger(pagePort) || pagePort < 1024 || pagePort > 65535) throw new Error("[zigbee] page_port must be a port from 1024 to 65535");
   return {
     path,

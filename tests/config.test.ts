@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dataDirFor, parseConfig, socketUrl } from "../src/config.js";
+import { baseTopicFor, copyMark, dataDirFor, defaultPagePort, parseConfig, socketUrl } from "../src/config.js";
 import { CONFIG_SCHEMA, NOT_IN_FORM, CONFIG_DESCRIPTOR } from "../src/settings.js";
 
 describe("the address a person types", () => {
@@ -39,6 +39,20 @@ describe("config", () => {
     expect(dataDirFor("/r/plugins/plugin.zigbee/0.1.0/config.toml", "plugin.zigbee")).toBe("/r/plugins/plugin.zigbee/data");
     expect(dataDirFor("/etc/hc/zigbee.toml", "plugin.zigbee")).toBe("/etc/hc/data");
     expect(dataDirFor("/etc/hc/zigbee.toml", "plugin.zigbee-2")).toBe("/etc/hc/data-zigbee-2");
+  });
+
+  it("gives each copy its own topics and page port", () => {
+    expect(copyMark("plugin.zigbee")).toBe("");
+    expect(baseTopicFor("plugin.zigbee")).toBe("zigbee2mqtt");
+    expect(baseTopicFor("plugin.zigbee-2")).toBe("zigbee2mqtt-2");
+    // Named by hand: the whole name marks it, as homeCore's copy_branches does.
+    expect(baseTopicFor("plugin.barn")).toBe("zigbee2mqtt-barn");
+    expect(baseTopicFor("plugin.zigbee-")).toBe("zigbee2mqtt-zigbee-");
+    expect(defaultPagePort("plugin.zigbee")).toBe(8485);
+    expect(defaultPagePort("plugin.zigbee-2")).toBe(8486);
+    expect(defaultPagePort("plugin.barn")).toBe(8485);
+    expect(parseConfig('[homecore]\nplugin_id = "plugin.zigbee-3"\n', "/x/c.toml").zigbee.pagePort).toBe(8487);
+    expect(parseConfig('[homecore]\nplugin_id = "plugin.zigbee-3"\n[zigbee]\npage_port = 9000\n', "/x/c.toml").zigbee.pagePort).toBe(9000);
   });
 
   it("every setting is in the form, or left out on purpose", () => {

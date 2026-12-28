@@ -9,7 +9,7 @@ import { Action, Capabilities, PluginBase, PluginNotice, RequiresRole, type Call
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Config } from "./config.js";
+import { baseTopicFor, defaultPagePort, type Config } from "./config.js";
 import { commandFor, devicesOf, stateOf, type Device, type Z2mDevice, type Z2mState } from "./expose.js";
 import { Z2mLink, type LogLevel } from "./link.js";
 import { parentsOf, scanFrom, scanFromFile, type Scan } from "./network.js";
@@ -19,7 +19,7 @@ import { BINDABLE, bindableOf, bindingsOf, endpointsOf, optionsOf, reportingOf, 
 import { CONFIG_DESCRIPTOR, CONFIG_SCHEMA } from "./settings.js";
 import { networkInterfaces } from "node:os";
 import { type AdapterStatus, type AdapterType, type Login, emptyStatus, findAdapters, hasPage, isSmlight, reachable, readSmlight, restartSmlight, tcpTarget } from "./adapters.js";
-import { ENGINE_ENV, Engine, adapterPort, linkSecrets } from "./engine.js";
+import { ENGINE_ENV, Engine, adapterPort, linkSecrets, portFree } from "./engine.js";
 
 /** State that follows a command within this long is reported as its result. */
 const CAUSE_WINDOW_MS = 5_000;
@@ -228,6 +228,11 @@ export class ZigbeePlugin extends PluginBase {
   /** What the adapter announced about itself on the network, when it was heard. */
   private adapterAnnounced: { name: string; serial: string | null } | null = null;
   /** Built in: why Zigbee2MQTT was not started at all. */
+  /** Built in: the page was asked for but its port was held by something else at start. */
+  private pagePortTaken = false;
+  /** Zigbee2MQTT itself found the port taken, after it looked free. */
+  private pageLost = false;
+  private adapterWatched = false;
   private builtinProblem: "" | "no_engine" | "no_adapter" | "no_adapter_type" | "start_failed" = "";
   private downTimer: NodeJS.Timeout | null = null;
   /** When each Zigbee device was last heard, and how often since this started. */
@@ -312,22 +317,55 @@ export class ZigbeePlugin extends PluginBase {
     const token = secrets.token;
     // Opened to the network, the page is on the port the person chose; kept to
     // this machine, on one nobody needs to know.
-    const port = z.page ? z.pagePort : secrets.port;
+    // A page port something else holds (another copy's page, say) must not
+    // stop Zigbee: it runs with its page closed, and a notice names the port.
+    this.pagePortTaken = z.page && (this.pageLost || !(await portFree(z.pagePort)));
+    if (this.pagePortTaken && !this.pageLost) this.log("warn", `Port ${z.pagePort} for Zigbee2MQTT's own page is in use by another program, so the page is not opened; Zigbee itself runs as usual. Choose another page port in the plugin's Settings`);
+    const open = z.page && !this.pagePortTaken;
+    const port = open ? z.pagePort : secrets.port;
     this.builtinToken = token;
     this.engine = new Engine(
       {
         engineDir, dataDir: join(z.dataDir, "zigbee2mqtt"),
         broker: { host: this.config.homecore.brokerHost, port: this.config.homecore.brokerPort, user: this.config.homecore.pluginId, password: this.config.homecore.password },
-        adapter: z.adapter, adapterType: type, port, token, open: z.page,
+        baseTopic: baseTopicFor(this.config.homecore.pluginId),
+        adapter: z.adapter, adapterType: type, port, token, open,
       },
       (level, message) => this.log(level, message),
-      () => this.refreshNotices(),
+      () => {
+        // Free when looked at, taken by the time Zigbee2MQTT listened (two
+        // copies starting together): the same answer, a moment later.
+        if (open && this.engine?.state === "failing" && /EADDRINUSE/.test(this.engine.why)) void this.reopenWithoutPage();
+        else this.refreshNotices();
+      },
     );
     this.engine.start();
     this.builtinUrl = `ws://127.0.0.1:${port}/api`;
     this.link = this.linkTo(this.builtinUrl, token);
     this.link.connect();
-    if (this.adapterHost) void this.watchAdapter();
+    if (this.adapterHost && !this.adapterWatched) {
+      this.adapterWatched = true;
+      void this.watchAdapter();
+    }
+  }
+
+  /** Zigbee2MQTT could not listen on the page's port: run it again with the page closed, and say so. */
+  private async reopenWithoutPage(): Promise<void> {
+    if (this.pageLost) return;
+    this.pageLost = true;
+    this.log("warn", `Zigbee2MQTT could not open its own page on port ${this.config.zigbee.pagePort}: another program holds it. It is started again with the page closed, so Zigbee works; choose another page port in the plugin's Settings`);
+    this.link?.close();
+    this.link = null;
+    const old = this.engine;
+    this.engine = null;
+    await old?.stop();
+    try {
+      await this.startBuiltin();
+    } catch (e) {
+      this.builtinProblem = "start_failed";
+      this.log("error", `Zigbee2MQTT could not be started again with its page closed: ${(e as Error).message}. No Zigbee device can be reached; restart the plugin after fixing that`);
+    }
+    this.refreshNotices();
   }
 
   // ── The adapter's own status ───────────────────────────────────────────────
@@ -731,6 +769,11 @@ export class ZigbeePlugin extends PluginBase {
       }
     }
     if (this.link?.connected && this.synced) {
+      if (z.mode === "builtin" && this.pagePortTaken) {
+        notices.push(PluginNotice.warning("page_port_taken", `Zigbee2MQTT's own page is not open: port ${z.pagePort} is in use by another program. Zigbee itself runs as usual.`, {
+          remedy: "On the plugin's Settings tab, choose another page port and save.",
+        }));
+      }
       if (this.info?.restart_required) {
         notices.push(PluginNotice.info("restart_required", "Zigbee2MQTT has settings that take effect after it restarts.", { remedy: "Restart it from the plugin's Settings tab. Devices stay paired; control pauses for about 20 seconds." }));
       }
@@ -855,6 +898,7 @@ export class ZigbeePlugin extends PluginBase {
       const z = this.config.zigbee;
       if (z.mode !== "builtin") throw new Error("homeCore does not run Zigbee2MQTT here; its page and token are your own Zigbee2MQTT's.");
       if (!z.page) throw new Error("Zigbee2MQTT's own page is not open to the network; turn it on in Settings first.");
+      if (this.pagePortTaken) throw new Error(`Zigbee2MQTT's own page is not open: port ${z.pagePort} is in use by another program. Choose another page port in Settings.`);
       if (!this.builtinToken) throw new Error("Zigbee2MQTT has not been started yet, so there is no token; set the adapter in Settings first.");
       this.log("info", "The token for Zigbee2MQTT's own page was read by an administrator");
       return { token: this.builtinToken, port: z.pagePort, host: lanAddress() };
@@ -1155,7 +1199,7 @@ export class ZigbeePlugin extends PluginBase {
       mode: this.config.zigbee.mode,
       address: this.config.zigbee.mode === "builtin" ? (this.config.zigbee.adapter || null) : (this.config.zigbee.url || null),
       engine: this.config.zigbee.mode === "builtin"
-        ? { delivered: Boolean(process.env[ENGINE_ENV]), state: this.engine?.state ?? "stopped", version: this.engine?.version ?? null, problem: this.engine?.why || null, adapter: this.config.zigbee.adapter || null, adapter_type: this.adapterType === "auto" ? this.config.zigbee.adapterType : this.adapterType, host: this.adapterHost || null, port: this.adapterTcpPort || null, own: this.adapterStatus ? { ...this.adapterStatus, radio: this.adapterRadio?.n ?? null } : null, page: this.config.zigbee.page ? { port: this.config.zigbee.pagePort, host: lanAddress() } : null }
+        ? { delivered: Boolean(process.env[ENGINE_ENV]), state: this.engine?.state ?? "stopped", version: this.engine?.version ?? null, problem: this.engine?.why || null, adapter: this.config.zigbee.adapter || null, adapter_type: this.adapterType === "auto" ? this.config.zigbee.adapterType : this.adapterType, host: this.adapterHost || null, port: this.adapterTcpPort || null, own: this.adapterStatus ? { ...this.adapterStatus, radio: this.adapterRadio?.n ?? null } : null, page: this.config.zigbee.page && !this.pagePortTaken ? { port: this.config.zigbee.pagePort, host: lanAddress() } : null, page_port: this.config.zigbee.pagePort, page_port_default: defaultPagePort(this.config.homecore.pluginId), page_port_taken: this.pagePortTaken }
         : null,
       connected: this.link?.connected ?? false,
       problem: this.link?.connected ? null : (this.downWhy || null),
