@@ -361,7 +361,7 @@ export async function startStandin({ port = 0, token = "", availability = false,
 
   /** A new door sensor pairs: joined, read, then in the device list, as Zigbee2MQTT does it. */
   let joins = 0;
-  function pair(model) {
+  function pair(model, ms = 1500, fail = false) {
     const ieee = `0x00158d00099${String(100 + joins++).padStart(5, "0")}`;
     const like = devices.find((d) => d.friendly_name === "Front door");
     const d = { ...structuredClone(like), ieee_address: ieee, friendly_name: ieee, network_address: 40000 + joins, interview_completed: false, interview_state: "IN_PROGRESS" };
@@ -373,19 +373,24 @@ export async function startStandin({ port = 0, token = "", availability = false,
     online.set(ieee, true);
     all("bridge/devices", devices);
     setTimeout(() => {
+      if (fail) {
+        d.interview_state = "FAILED";
+        all("bridge/event", { type: "device_interview", data: { ...data, status: "failed" } });
+        return all("bridge/devices", devices);
+      }
       d.interview_completed = true;
       d.interview_state = "SUCCESSFUL";
       all("bridge/event", { type: "device_interview", data: { ...data, status: "successful", supported: true, definition: d.definition } });
       all("bridge/devices", devices);
       states.set(ieee, { contact: true, battery: 100, linkquality: 150 });
       all(ieee, states.get(ieee));
-    }, 1500);
+    }, ms);
   }
 
-  /** A JSON line as on stdin: a reading changes, a device drops off, the next set fails. */
+  /** A JSON line as on stdin (`{"join":"door","ms":20000,"fail":true}` pairs slowly and fails): a reading changes, a device drops off, the next set fails. */
   function line(text) {
     const m = JSON.parse(text);
-    if (m.join) return pair(String(m.join));
+    if (m.join) return pair(String(m.join), m.ms, m.fail === true);
     const d = byName(m.device);
     if (!d) throw new Error(`no device called ${m.device}`);
     const { device: _d, availability: a, refuse: r, ...patch } = m;

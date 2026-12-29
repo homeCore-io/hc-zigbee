@@ -7,7 +7,8 @@
 	import Adapter from './lib/Adapter.svelte';
 	import Mesh from './lib/Mesh.svelte';
 	import { watchNetwork } from './lib/live.svelte.js';
-	import { adopt, ago, band, failed, families, isRouter } from './lib/zigbee.js';
+	import Pairing from './lib/Pairing.svelte';
+	import { adopt, ago, band, failed, families, isRouter, SIGNAL_BARS, signalBars, signalCounts } from './lib/zigbee.js';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -36,17 +37,11 @@
 	const unread = $derived(nodes.filter((n) => n.read === 'FAILED' || n.supported === false));
 	const fams = $derived(families(nodes));
 	const signals = $derived(nodes.map((n) => n.link_quality).filter((v) => typeof v === 'number'));
-	// Seven bars, weakest to strongest.
-	const histogram = $derived.by(() => {
-		const bars = Array.from({ length: 7 }, () => 0);
-		for (const v of signals) bars[Math.min(6, Math.floor(v / (256 / 7)))]++;
-		return bars;
-	});
-	// Each bar's color is the word for the middle of its range.
-	const BAR_BAND = Array.from({ length: 7 }, (_, i) => band((i + 0.5) * (256 / 7)));
+	// Seven bars, weakest to strongest, each colored by the word for its range.
+	const histogram = $derived(signalBars(signals));
+	const BAR_BAND = SIGNAL_BARS.map(band);
 	const tallest = $derived(Math.max(1, ...histogram));
-	const good = $derived(signals.filter((v) => band(v) === 'good').length);
-	const weak = $derived(signals.filter((v) => band(v) === 'weak').length);
+	const sig = $derived(signalCounts(nodes));
 	const messages = $derived(nodes.reduce((a, n) => a + (n.messages ?? 0), 0));
 	const busiest = $derived([...nodes].filter((n) => n.answering !== false).sort((a, b) => (b.messages ?? 0) - (a.messages ?? 0))[0]);
 	const routers = $derived(nodes.filter(isRouter).length);
@@ -156,7 +151,6 @@
 					<button class="hc-btn" onclick={() => go('network')}>Open the live map</button>
 					<button class="hc-btn" onclick={() => go('devices')}>All devices</button>
 				</div>
-				{#if status?.pairing_open}<p class="hc-small" role="status">Pairing is open. Put the new device in pairing mode now.</p>{/if}
 			</div>
 			{#if nodes.length}
 				<button class="mini" onclick={() => go('network')} aria-label="Open the live map">
@@ -164,6 +158,7 @@
 				</button>
 			{/if}
 		</section>
+		<Pairing {status} now={s?.now ?? Date.now()} {admin} busy={busy === 'pair'} onstop={() => pair(0)} onopen={() => pair(240)} />
 	{/if}
 
 	{#if nodes.length}
@@ -176,9 +171,9 @@
 			</div>
 			<div class="hc-stat">
 				<span class="hc-eyebrow">Signal</span>
-				<span class="hc-stat-value">{good} good{#if weak}<small class="bad"> · {weak} weak</small>{/if}</span>
+				<span class="hc-stat-value sig">{#if sig.good}<span>{sig.good} good</span>{/if}{#if sig.fair}<span class="fair">{sig.fair} fair</span>{/if}{#if sig.weak}<span class="bad">{sig.weak} weak</span>{/if}{#if !signals.length}<span>No readings yet</span>{/if}</span>
 				<span class="histo" aria-hidden="true">{#each histogram as n, i (i)}<i class={[BAR_BAND[i]]} style:height="{n ? 18 + (n / tallest) * 82 : 6}%"></i>{/each}</span>
-				<span class="hc-small">weakest to strongest</span>
+				<span class="hc-small">{nodes.length} {nodes.length === 1 ? 'device' : 'devices'}, weakest to strongest{sig.unknown && signals.length ? `. ${sig.unknown} ${sig.unknown === 1 ? 'has' : 'have'} sent no reading yet` : ''}</span>
 			</div>
 			<div class="hc-stat">
 				<span class="hc-eyebrow">Batteries</span>
@@ -398,6 +393,17 @@
 		font-size: var(--text-small);
 		font-weight: 500;
 		color: var(--ink-muted);
+	}
+	.sig {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0 var(--space-3);
+	}
+	.sig .fair {
+		color: var(--state-on);
+	}
+	.sig .bad {
+		color: var(--state-bad-ink, var(--state-bad));
 	}
 	.hc-stat small.bad {
 		color: var(--state-bad-ink, var(--state-bad));

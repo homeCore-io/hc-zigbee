@@ -13,6 +13,7 @@ import { baseTopicFor, defaultPagePort, type Config } from "./config.js";
 import { commandFor, devicesOf, stateOf, type Device, type Z2mDevice, type Z2mState } from "./expose.js";
 import { Z2mLink, type LogLevel } from "./link.js";
 import { parentsOf, scanFrom, scanFromFile, type Scan } from "./network.js";
+import { PairingLog } from "./pairing.js";
 import { optionsFor, settingsOf } from "./z2msettings.js";
 import { groupAsDevice, groupKey, groupable } from "./groups.js";
 import { BINDABLE, bindableOf, bindingsOf, endpointsOf, optionsOf, reportingOf, type Group } from "./detail.js";
@@ -239,6 +240,10 @@ export class ZigbeePlugin extends PluginBase {
   private readonly heard = new Map<string, { at: number; count: number }>();
   /** When each device joined, since the plugin started. */
   private readonly joined = new Map<string, number>();
+  /** What each device that tried to join has got to, for the pairing panel. */
+  private readonly pairing = new PairingLog();
+  /** When pairing last opened, while it is open. */
+  private pairingOpened: number | null = null;
   private groups: Group[] = [];
   /** Devices a firmware update was started for and has not ended. */
   private readonly updating = new Set<string>();
@@ -525,6 +530,9 @@ export class ZigbeePlugin extends PluginBase {
     } else if (what === "info") {
       const first = !this.info;
       this.info = (payload ?? {}) as Record<string, any>;
+      const open = this.info.permit_join === true;
+      if (open && this.pairingOpened === null) this.pairingOpened = Date.now();
+      else if (!open) this.pairingOpened = null;
       if (first) this.log("info", `Zigbee2MQTT ${this.info.version ?? "?"} with a ${this.info.coordinator?.type ?? "?"} adapter on channel ${this.info.network?.channel ?? "?"}`);
       this.refreshAvailability();
       this.refreshNotices();
@@ -541,6 +549,7 @@ export class ZigbeePlugin extends PluginBase {
       const p = (payload ?? {}) as { type?: unknown; data?: { friendly_name?: unknown; status?: unknown; ieee_address?: unknown } };
       const name = typeof p.data?.friendly_name === "string" ? p.data.friendly_name : "a device";
       const ieee = typeof p.data?.ieee_address === "string" ? p.data.ieee_address : null;
+      this.pairing.event(p.type, p.data?.status, ieee, name, Date.now());
       if (p.type === "device_joined") {
         this.log("info", `${name} joined the Zigbee network; Zigbee2MQTT is reading what it can do`);
         // Kept so the Devices screen can offer to name it; an old device that
@@ -1210,6 +1219,22 @@ export class ZigbeePlugin extends PluginBase {
       channel: i?.network?.channel ?? null,
       pairing_open: i?.permit_join === true,
       pairing_ends: i?.permit_join_end ?? null,
+      pairing_opened: this.pairingOpened,
+      // Each device that tried to join lately, and how far it got.
+      pairing: this.pairing.list(Date.now()).map((e) => {
+        const z = this.z2m.get(e.address);
+        return {
+          address: e.address,
+          name: z?.friendly_name ?? e.name,
+          model: [z?.definition?.vendor ?? z?.manufacturer, z?.definition?.model ?? z?.model_id].filter(Boolean).join(" ") || null,
+          description: z?.definition?.description ?? null,
+          supported: z ? z.supported !== false : null,
+          stage: e.stage,
+          first: e.first,
+          at: e.at,
+          kinds: [...this.devices.values()].filter((d) => d.ieee === e.address).map((d) => d.kind),
+        };
+      }),
       restart_required: i?.restart_required === true,
       availability_on: this.availabilityOn,
       devices: Math.max(0, this.z2m.size - 1),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ago, band, changeWords, depths, families, figures, layout, lines, pathOf, tree } from './zigbee.js';
+import { pairRows, signalBars, signalCounts, ago, band, changeWords, depths, families, figures, layout, lines, pathOf, tree } from './zigbee.js';
 
 const C = { address: '0xc0' };
 const node = (address, role, extra = {}) => ({ address, role, name: address, devices: [], link_quality: 150, answering: true, parent: null, ...extra });
@@ -155,4 +155,35 @@ describe("a device's own section", () => {
 		expect(reportWords({ min: 0, max: 3600, change: 0 })).toBe('At least every 1 hour, on any change');
 		expect(reportWords({ min: 0, max: 65535, change: null })).toBe('Not reported on its own');
 	});
+});
+
+it('counts every device in a signal band, those with no reading too', () => {
+	expect(signalCounts([{ link_quality: 200 }, { link_quality: 130 }, { link_quality: 80 }, { link_quality: null }])).toEqual({ good: 2, fair: 1, weak: 0, unknown: 1 });
+});
+
+describe('pairRows', () => {
+	const at = 1_000_000;
+	const one = (stage, more = {}) => ({ pairing_open: true, pairing: [{ address: '0x1', name: '0x1', model: 'Aqara TH', stage, at, first: at, kinds: [], ...more }] });
+	it('says how far a joining device got', () => {
+		expect(pairRows(one('found'), at + 1000)[0]).toMatchObject({ step: 0, tone: 'now' });
+		expect(pairRows(one('reading'), at + 1000)[0]).toMatchObject({ step: 1, tone: 'now' });
+		expect(pairRows(one('added', { kinds: ['temperature_sensor'] }), at)[0]).toMatchObject({ step: 2, tone: 'good' });
+		expect(pairRows(one('failed'), at)[0]).toMatchObject({ step: 1, tone: 'bad' });
+		expect(pairRows(one('left'), at)[0].tone).toBe('off');
+	});
+	it('warns when a device being read has gone quiet', () => {
+		const r = pairRows(one('reading'), at + 60_000)[0];
+		expect(r.tone).toBe('warn');
+		expect(r.words).toMatch(/Keep it awake/);
+	});
+	it('keeps recent ones a few minutes after pairing closes, then drops them', () => {
+		const closed = { ...one('added'), pairing_open: false };
+		expect(pairRows(closed, at + 60_000)).toHaveLength(1);
+		expect(pairRows(closed, at + 6 * 60_000)).toHaveLength(0);
+	});
+});
+
+it('puts each reading in a bar of its own band', () => {
+	// 59 is weak, 60 and 119 fair, 120 and 255 good.
+	expect(signalBars([0, 59, 60, 119, 120, 255])).toEqual([1, 1, 1, 1, 1, 0, 1]);
 });
