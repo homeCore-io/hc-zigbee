@@ -359,3 +359,72 @@ export function reportWords(r) {
 	const often = r.min > 0 ? `No more than every ${span(r.min)}, at least every ${span(r.max)}` : `At least every ${span(r.max)}`;
 	return r.change ? `${often}, when it changes by ${r.change}` : `${often}, on any change`;
 }
+
+/**
+ * How many devices are in each signal band, with those that have sent no
+ * reading counted too, so the figures add up to the device count.
+ */
+export function signalCounts(nodes) {
+	const n = { good: 0, fair: 0, weak: 0, unknown: 0 };
+	for (const x of nodes) n[band(x.link_quality) || 'unknown']++;
+	return n;
+}
+
+/** How long a device that tried to join stays on the pairing panel once pairing has closed. */
+export const PAIR_SHOWN_MS = 5 * 60_000;
+
+/** A device mid-read that has said nothing for this long has likely gone back to sleep. */
+export const PAIR_SLOW_MS = 45_000;
+
+/**
+ * The devices that tried to join, as the pairing panel draws them: how far
+ * each got (0 found, 1 being read, 2 added), whether that went wrong, and
+ * what to tell the person. While pairing is open all that the plugin still
+ * holds are shown; after it closes, only the recent ones.
+ */
+export function pairRows(status, now = Date.now()) {
+	const open = status?.pairing_open === true;
+	return (status?.pairing ?? [])
+		.filter((e) => open || now - e.at < PAIR_SHOWN_MS)
+		.map((e) => {
+			const what = e.description || e.model || 'A new device';
+			const kinds = (e.kinds ?? []).map((k) => kindWords(k).toLowerCase());
+			const slow = now - e.at > PAIR_SLOW_MS;
+			const row = { address: e.address, name: e.name, what, at: e.at, step: 0, tone: 'now', words: '' };
+			if (e.stage === 'found') {
+				row.words = slow ? 'It joined, but Zigbee2MQTT has not started reading it. Press its button to wake it.' : 'It joined. Zigbee2MQTT reads what it can do next.';
+				row.tone = slow ? 'warn' : 'now';
+			} else if (e.stage === 'reading') {
+				row.step = 1;
+				row.words = slow ? 'Still being read. Keep it awake: press its button every few seconds, close to the adapter.' : 'Zigbee2MQTT is reading what it can do. This takes up to a minute.';
+				row.tone = slow ? 'warn' : 'now';
+			} else if (e.stage === 'added') {
+				row.step = 2;
+				row.tone = e.supported === false ? 'warn' : 'good';
+				row.words =
+					e.supported === false
+						? 'Paired, but Zigbee2MQTT does not know this model, so nothing is known about what it can do.'
+						: kinds.length
+							? `Added to homeCore as ${kinds.join(' and ')}.`
+							: 'Added. Its homeCore device appears in a moment.';
+			} else if (e.stage === 'failed') {
+				row.step = 1;
+				row.tone = 'bad';
+				row.words = 'Zigbee2MQTT could not read what it can do. Wake it and pair it again close to the adapter.';
+			} else {
+				row.tone = 'off';
+				row.words = 'It left the network.';
+			}
+			return row;
+		});
+}
+
+/** Where the signal chart's seven bars begin: two weak, two fair, three good, so a bar's color is its devices' word. */
+export const SIGNAL_BARS = [0, FAIR / 2, FAIR, (FAIR + GOOD) / 2, GOOD, 165, 210];
+
+/** How many readings fall in each of the chart's bars. */
+export function signalBars(values) {
+	const bars = SIGNAL_BARS.map(() => 0);
+	for (const v of values) bars[SIGNAL_BARS.findLastIndex((from) => v >= from)]++;
+	return bars;
+}

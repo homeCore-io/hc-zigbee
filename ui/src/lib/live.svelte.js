@@ -48,6 +48,11 @@ export function watchNetwork(hc) {
 
 	void read();
 	const poll = setInterval(() => void read(), 5000);
+	// While pairing is open, or a device that tried to join is still being
+	// shown, a joining device should show within a second or two.
+	const quick = setInterval(() => {
+		if (s.status?.pairing_open || s.status?.pairing?.some((e) => e.stage === 'found' || e.stage === 'reading')) void read();
+	}, 1500);
 	const clock = setInterval(() => (s.now = Date.now()), 1000);
 	const off = hc.devices.subscribe(heard);
 	return {
@@ -55,6 +60,7 @@ export function watchNetwork(hc) {
 		read,
 		stop() {
 			clearInterval(poll);
+			clearInterval(quick);
 			clearInterval(clock);
 			timers.forEach(clearTimeout);
 			off?.();

@@ -6,8 +6,9 @@
 <script>
 	import { untrack } from 'svelte';
 	import Kind from './lib/Kind.svelte';
+	import Pairing from './lib/Pairing.svelte';
 	import { watchNetwork } from './lib/live.svelte.js';
-	import { adopt, ago, band, bars, batteryOf, chartOf, clock, failed, familyOf, isRouter, kindWords, lowBattery, nowOf, rank, spark, times } from './lib/zigbee.js';
+	import { adopt, ago, band, bars, batteryOf, chartOf, failed, familyOf, isRouter, kindWords, lowBattery, nowOf, rank, spark, times } from './lib/zigbee.js';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -202,7 +203,6 @@
 	// ---- pairing ----
 	let busy = $state('');
 	let error = $state('');
-	const left = $derived(status?.pairing_open ? (status.pairing_ends ?? 0) - (s?.now ?? 0) : 0);
 	async function pair(seconds) {
 		busy = 'pair';
 		const r = await hc.action('permit_join', { seconds });
@@ -297,15 +297,7 @@
 	{/if}
 	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 
-	{#if status?.pairing_open}
-		<div class="pairing" role="status">
-			<span class="beacon" aria-hidden="true"><i></i><i></i><i></i></span>
-			<span class="hc-notice-text"
-				><strong>Pairing is open for {clock(left)}</strong><span class="hc-small">Put the new device in pairing mode, usually by holding its button for 5 seconds. It shows here when it joins.</span></span
-			>
-			{#if admin}<button class="hc-btn" disabled={busy === 'pair'} onclick={() => pair(0)}>Stop pairing</button>{/if}
-		</div>
-	{/if}
+	<Pairing {status} now={s?.now ?? Date.now()} {admin} busy={busy === 'pair'} onstop={() => pair(0)} onopen={() => pair(240)} />
 
 	{#each joined as n (n.address)}
 		<form
@@ -486,7 +478,6 @@
 	}
 
 	/* ---- pairing, and what just joined ---- */
-	.pairing,
 	.joined {
 		display: flex;
 		align-items: center;
@@ -500,7 +491,6 @@
 	.joined {
 		background: var(--surface);
 	}
-	.pairing .hc-notice-text,
 	.joined .hc-notice-text {
 		flex: 1 1 260px;
 		min-width: 0;
@@ -511,36 +501,6 @@
 	}
 	.joined .hc-select {
 		flex: 0 1 180px;
-	}
-	.beacon {
-		position: relative;
-		flex: none;
-		width: 36px;
-		height: 36px;
-	}
-	.beacon i {
-		position: absolute;
-		inset: 12px;
-		border-radius: 50%;
-		background: var(--accent);
-	}
-	.beacon i + i {
-		background: none;
-		border: 2px solid var(--accent);
-		animation: ring 2.4s ease-out infinite;
-	}
-	.beacon i + i + i {
-		animation-delay: 1.2s;
-	}
-	@keyframes ring {
-		from {
-			transform: scale(1);
-			opacity: 0.9;
-		}
-		to {
-			transform: scale(3);
-			opacity: 0;
-		}
 	}
 	.jicon,
 	.icon {
@@ -810,9 +770,5 @@
 		}
 	}
 	@media (prefers-reduced-motion: reduce) {
-		.beacon i + i {
-			animation: none;
-			opacity: 0.4;
-		}
 	}
 </style>
